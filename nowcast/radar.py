@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import gzip
 import io
+import re
 import json
 import struct
 import time
@@ -470,25 +471,104 @@ class RadarIngest:
             })
         return out
 
+    REDEMET_COUNTRIES = ['ARGENTINA', 'ARUBA', 'ANGUILLA ISL.', 'ANTILLES', 'BAHAMAS', 'BARBADOS', 'BELIZE', 'BOLIVIA', 'BRASIL', 'CAYMAN ISLANDS', 'CHILE', 'COLOMBIA', 'COSTA RICA', 'CUBA', 'DOMINICA', 'DOMINICAN REPUBLIC', 'ECUADOR', 'EL SALVADOR', 'FALKLAND ISLANDS', 'FRENCH GUYANA', 'GALAPAGOS I. (ECUADOR)', 'GRENADA', 'GUATEMALA', 'GUYANA', 'HAITI', 'HONDURAS', 'JAMAICA', 'LEEWARD ISLANDS', 'MEXICO', 'MONTSERRAT ISLAND', 'NICARAGUA', 'PANAMA', 'PARAGUAY', 'PERU', 'PUERTO RICO', 'ST. KITTS & NEVIS', 'ST. LUCIA ISLAND', 'ST.VINCENT/GRENADINES', 'SURINAM', 'TRINIDAD & TOBAGO', 'TURKS & CAICOS I.', 'URUGUAY', 'VENEZUELA', 'VIRGIN ISL.']
+
+    def redemet_api(self, path: str, **params):
+        import os
+        key = os.environ.get("REDEMET_API_KEY", "").strip()
+        if not key:
+            raise RuntimeError("sem REDEMET_API_KEY")
+        params["api_key"] = key
+        r = _s.get(f"https://api-redemet.decea.mil.br/{path}", params=params, timeout=40)
+        if r.status_code != 200:
+            raise RuntimeError(f"REDEMET {path}: HTTP {r.status_code}")
+        return r.json()
+
+    def redemet_aerodromes(self) -> list[dict]:
+        """Mesma fonte de estacoes-sideral.html: aeródromos da América Latina e METAR de cada um."""
+        from . import metar as M
+        if time.time() - getattr(self, "aero_at", 0) > 86400 or not getattr(self, "aero", None):
+            aero = {}
+            def inv(country):
+                j = self.redemet_api("aerodromos/", pais=country)
+                rows = j.get("data") if isinstance(j.get("data"), list) else (j.get("data") or {}).get("data") or []
+                return [(country, r) for r in rows]
+            with ThreadPoolExecutor(6) as pool:
+                for lst in pool.map(lambda c: _safe(inv, c) or [], self.REDEMET_COUNTRIES):
+                    for country, r in lst:
+                        code = str(r.get("cod") or r.get("localidade") or "").upper()
+                        try:
+                            lat, lon = float(r.get("lat_dec")), float(r.get("lon_dec"))
+                        except (TypeError, ValueError):
+                            continue
+                        if code:
+                            aero[code] = {"code": code, "name": str(r.get("nome") or code).strip(), "city": r.get("cidade"), "uf": r.get("uf"), "lat": lat, "lon": lon, "country": country}
+            if aero:
+                self.aero, self.aero_at = aero, time.time()
+        aero = getattr(self, "aero", {}) or {}
+        # quem está publicando METAR (status verde/amarelo/vermelho)
+        st = self.redemet_api("aerodromos/status", pais=",".join(self.REDEMET_COUNTRIES))
+        rows = st.get("data") if isinstance(st.get("data"), list) else (st.get("data") or {}).get("data") or []
+        active = [str(r[0]).upper() for r in rows if isinstance(r, list) and len(r) >= 5 and str(r[4]).lower() in ("g", "y", "r", "verde", "amarelo", "vermelho")]
+        if not active:
+            active = [str(r[0]).upper() for r in rows if isinstance(r, list) and r]
+        def info(code):
+            j = self.redemet_api("aerodromos/info", localidade=code, metar="sim", taf="nao")
+            d = j.get("data") if isinstance(j.get("data"), dict) else {}
+            raw = d.get("metar") or d.get("METAR") or ""
+            dec = M.decode(str(raw))
+            a = aero.get(code, {})
+            lat, lon = a.get("lat"), a.get("lon")
+            if lat is None:
+                return None
+            m = re.search(r"\b(\d{2})(\d{2})(\d{2})Z\b", str(raw))
+            obs = None
+            if m:
+                now = datetime.now(timezone.utc)
+                obs = now.replace(day=int(m.group(1)), hour=int(m.group(2)), minute=int(m.group(3)), second=0, microsecond=0)
+                if obs > now + timedelta(hours=1):
+                    obs -= timedelta(days=28)
+            return {"id": f"REDEMET:{code}", "network": "REDEMET", "code": code, "name": a.get("name") or code, "uf": a.get("uf"),
+                    "lat": lat, "lon": lon, "observedAt": obs.strftime("%Y-%m-%dT%H:%M:%SZ") if obs else None,
+                    "temperature": dec.get("temperature"), "humidity": dec.get("humidity"), "pressure": dec.get("pressure"),
+                    "dewpoint": dec.get("dewpoint"), "windSpeed": dec.get("windSpeed"), "windGust": dec.get("windGust"),
+                    "windDirection": dec.get("windDirection"), "visibility": dec.get("visibility"), "weather": dec.get("weather"),
+                    "clouds": dec.get("clouds"), "kind": "metar"}
+        out = []
+        with ThreadPoolExecutor(6) as pool:
+            for r in pool.map(lambda c: _safe(info, c), active):
+                if r and r.get("temperature") is not None:
+                    out.append(r)
+        return out
+
     def stations_cycle(self) -> int:
         if time.time() - self.last_stations < 600:
             return 0
-        rows = self.metar_rows()
-        src = {"METAR": {"count": len(rows), "ok": bool(rows)}}
+        rows, src = [], {}
+        try:
+            rows = self.redemet_aerodromes()
+            src["REDEMET"] = {"count": len(rows), "ok": bool(rows)}
+        except Exception as exc:
+            log(f"REDEMET aeródromos: {exc}")
+            src["REDEMET"] = {"count": 0, "ok": False}
+        have = {r["code"] for r in rows}
+        noaa = [r for r in self.metar_rows() if r["code"] not in have]
+        rows += noaa
+        src["METAR (NOAA)"] = {"count": len(noaa), "ok": bool(noaa)}
         try:
             j = _get(f"{BACKEND}/api/estacoes/sideral", timeout=120).json()
-            pluv = [s for s in j.get("stations") or [] if s.get("network") in ("CEMADEN", "ANA", "CEMADEN-HIDRO", "INMET", "DCRS")
+            pluv = [s for s in j.get("stations") or [] if s.get("network") in ("CEMADEN", "INMET", "DCRS")
                     and s.get("lat") is not None and (s.get("rain24h") is not None or s.get("rain1h") is not None or s.get("temperature") is not None)]
             for s in pluv:
                 s["kind"] = "auto" if s.get("temperature") is not None else "pluvio"
             rows += pluv
             for k, v in (j.get("sources") or {}).items():
-                if k != "METAR":
+                if k not in ("METAR", "REDEMET"):
                     src[k] = {"count": v.get("count"), "ok": not v.get("error")}
         except Exception as exc:
             log(f"estações do backend: {exc}")
         keys = ["id", "network", "code", "name", "uf", "lat", "lon", "observedAt", "temperature", "humidity", "pressure", "dewpoint",
-                "windSpeed", "windGust", "windDirection", "rain1h", "rain24h", "riverLevel", "visibility", "weather", "flightCategory", "kind"]
+                "windSpeed", "windGust", "windDirection", "rain1h", "rain24h", "riverLevel", "visibility", "weather", "clouds", "flightCategory", "kind"]
         payload = {"updated": iso(time.time()), "fields": keys, "rows": [[r.get(k) for k in keys] for r in rows], "sources": src}
         self.store.put("stations.json.gz", gzip.compress(json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode(), 6, mtime=0), "application/gzip")
         self.last_stations = time.time()

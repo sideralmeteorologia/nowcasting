@@ -215,3 +215,11 @@ def test_radar_decoder_and_pack():
     items = [{"id": "x", "t": 1, "png": b"abc"}, {"id": "y", "t": 2, "png": b"defgh"}]
     back = radar.unpack(radar.pack(items))
     assert [b["png"] for b in back] == [b"abc", b"defgh"] and back[1]["id"] == "y"
+
+
+def test_metar_decode():
+    from nowcast import metar
+    d = metar.decode("METAR SBGR 041800Z 15012G25KT 9999 -TSRA FEW030CB BKN040 27/M02 Q1012=")
+    assert d["windDirection"] == 150 and abs(d["windSpeed"] - 22.2) < 0.1 and abs(d["windGust"] - 46.3) < 0.1
+    assert d["visibility"] == 10.0 and d["temperature"] == 27 and d["dewpoint"] == -2 and d["pressure"] == 1012
+    assert d["weather"] == "-TSRA" and "FEW030" in d["clouds"] and 10 < d["humidity"] < 20

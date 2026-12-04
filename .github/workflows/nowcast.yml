@@ -39,6 +39,7 @@ jobs:
       - name: Processar GOES-19 ABI + GLM
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REDEMET_API_KEY: ${{ secrets.REDEMET_API_KEY }}
           NOWCAST_MODE: ${{ inputs.mode || vars.NOWCAST_MODE || 'loop' }}
           NOWCAST_MAX_SECONDS: ${{ vars.NOWCAST_MAX_SECONDS || '10200' }}
         run: python -m nowcast.main --mode "$NOWCAST_MODE" --max-seconds "$NOWCAST_MAX_SECONDS"
