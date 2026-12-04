@@ -233,6 +233,7 @@ class RadarIngest:
         self.seen: set[tuple] = set()
         self.last_upload = 0.0
         self.last_stations = 0.0
+        self.trash: list[tuple[float, str]] = []
 
     # ---------- índice
     def load(self) -> None:
@@ -246,9 +247,10 @@ class RadarIngest:
         # recarrega o conteúdo dos pacotes ainda abertos (últimos 30 min) para não perder imagens
         cut = slot_key(time.time() - 1800)
         for name, info in self.index["packs"].items():
-            if info.get("slot", "") >= cut and name in self.store.assets:
+            f = info.get("file") or name
+            if info.get("slot", "") >= cut and f in self.store.assets:
                 try:
-                    items = unpack(self.store.get(name))
+                    items = unpack(self.store.get(f))
                     self.packs[name] = {it["id"]: it for it in items}
                     for it in items:
                         if not (it["src"] == "redemet" and it.get("kind") == "rgba"):  # refaz as antigas em cores originais
@@ -273,14 +275,22 @@ class RadarIngest:
         if not self.dirty or (not force and time.time() - self.last_upload < 240):
             return 0
         n = 0
+        # Cada versão de um pacote vira um arquivo novo (nome com a versão); o antigo só é
+        # apagado 15 min depois. Assim nenhum navegador pede um arquivo que está sendo
+        # trocado (antes havia um intervalo apagar→enviar em que a imagem sumia).
         for name in sorted(self.dirty):
             items = list(self.packs[name].values())
             data = pack(items)
-            self.store.put(name, data, "application/octet-stream")
+            v = int(time.time())
+            file = f"{name[:-4]}_{v}.bin"
+            self.store.put(file, data, "application/octet-stream")
+            old = self.index["packs"].get(name, {}).get("file")
+            if old and old != file:
+                self.trash.append((time.time(), old))
             parts = name[4:-4].split("_")
             self.index["packs"][name] = {
-                "src": parts[0], "product": parts[1], "slot": parts[2], "bytes": len(data),
-                "v": int(time.time()), "items": [[it["id"], int(it["t"])] for it in items],
+                "src": parts[0], "product": parts[1], "slot": parts[2], "bytes": len(data), "file": file,
+                "v": v, "items": [[it["id"], int(it["t"])] for it in items],
             }
             n += 1
         self.dirty.clear()
@@ -292,15 +302,23 @@ class RadarIngest:
         self.index["sites"] = self.sites()
         self.store.put("radar.json", json.dumps(self.index, ensure_ascii=False, separators=(",", ":")).encode(), "application/json")
         self.last_upload = time.time()
+        keep = []
+        for t, f in self.trash:
+            if time.time() - t > 900:
+                self.store.delete(f)
+            else:
+                keep.append((t, f))
+        self.trash = keep
         return n
 
     def prune(self) -> None:
         cut = slot_key(time.time() - WINDOW_HOURS * 3600)
         for name in [n for n, i in self.index["packs"].items() if i["slot"] < cut]:
-            self.store.delete(name)
+            self.trash.append((time.time(), self.index["packs"][name].get("file") or name))
             self.index["packs"].pop(name, None)
             self.packs.pop(name, None)
-        for name in [n for n in self.store.assets if n.startswith("rpk_") and n not in self.index["packs"]]:
+        live = {i.get("file") or n for n, i in self.index["packs"].items()} | {f for _, f in self.trash}
+        for name in [n for n in self.store.assets if n.startswith("rpk_") and n not in live]:
             self.store.delete(name)
         old = slot_key(time.time() - 1800)
         for name in [n for n in self.packs if self.index["packs"].get(n, {}).get("slot", "9") < old]:

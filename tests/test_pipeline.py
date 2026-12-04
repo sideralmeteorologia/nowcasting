@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import io
 import json
+import time as time_mod
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -236,3 +237,25 @@ def test_redemet_decoder():
     c = d(a)
     val = lambda k: d.lo + (k - 1) / 254 * (d.hi - d.lo)
     assert abs(val(c[0, 0]) - 20) < 0.6 and abs(val(c[0, 1]) - 45) < 0.6 and c[0, 2] == 0 and 43 < val(c[0, 3]) < 45.1
+
+
+def test_radar_versioned_packs(tmp_path):
+    from nowcast import radar
+    from nowcast.publish import LocalStore
+    st = LocalStore(tmp_path)
+    st.open()
+    ing = radar.RadarIngest(st)
+    ing.load()
+    now = int(time_mod.time())
+    item = {"id": "x", "src": "cptec", "kind": "value", "product": "cappi3km", "t": now, "png": b"p1"}
+    ing.add("cptec", "cappi3km", item)
+    ing.flush(force=True)
+    (name, info), = ing.index["packs"].items()
+    assert info["file"] in st.assets and info["file"] != name
+    first = info["file"]
+    time_mod.sleep(1.1)
+    ing.add("cptec", "cappi3km", {**item, "id": "y", "png": b"p2"})
+    ing.flush(force=True)
+    info2 = ing.index["packs"][name]
+    assert info2["file"] != first and first in st.assets  # o antigo fica até o prazo
+    assert len(radar.unpack(st.get(info2["file"]))) == 2
