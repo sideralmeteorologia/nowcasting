@@ -1,0 +1,32 @@
+name: Probe SMN (teste de acesso)
+on:
+  push:
+    paths: [".github/workflows/probe-smn.yml"]
+permissions:
+  contents: write
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Testar acesso ao SMN
+        run: |
+          UA="Mozilla/5.0 (compatible; SideralNowcast/1.0; +https://sideralmeteorologia.com.br)"
+          for u in \
+            https://www.smn.gob.ar/radar \
+            https://estaticos.smn.gob.ar/vmsr/radar/RMA2_240_ZH_CMAX_20241129_105715Z.png \
+            https://estaticos.smn.gob.ar/vmsr/radar/ \
+            https://ws1.smn.gob.ar/v1/images/radar \
+            https://ws2.smn.gob.ar/v1/images/radar ; do
+            echo "=== $u" >> probe.txt
+            curl -s -m 25 -A "$UA" -D hdr.txt -o body.bin -w "status=%{http_code} size=%{size_download} type=%{content_type}\n" "$u" >> probe.txt || echo "curl falhou" >> probe.txt
+            grep -i -E "^(server|cf-mitigated|cf-ray|location|content-type):" hdr.txt >> probe.txt || true
+            head -c 600 body.bin | tr -c '[:print:]\n' '.' >> probe.txt; echo >> probe.txt
+          done
+          cat probe.txt
+      - name: Salvar resultado num ramo
+        run: |
+          git init -q r && cd r && cp ../probe.txt . 
+          git config user.name probe && git config user.email probe@users.noreply.github.com
+          git checkout -q -b probe-smn && git add probe.txt && git commit -qm "probe smn"
+          git push -f "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}" probe-smn
