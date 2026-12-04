@@ -249,20 +249,18 @@ class Nowcast:
         tmp = self.work / "glm"
         tmp.mkdir(parents=True, exist_ok=True)
 
-        def work(key):
-            p = s3.download(key, tmp / key.rsplit("/", 1)[-1])
-            try:
-                return key, glm.read_flashes(p)
-            finally:
-                p.unlink(missing_ok=True)
+        def fetch(key):
+            return key, s3.download(key, tmp / key.rsplit("/", 1)[-1])
 
+        # Downloads em paralelo; a leitura NetCDF/HDF5 não é segura entre threads: fica sequencial.
         with ThreadPoolExecutor(max_workers=8) as pool:
-            results = list(pool.map(lambda k: _safe(work, k), new))
+            fetched = [r for r in pool.map(lambda k: _safe(fetch, k), new) if r is not None]
         count = 0
-        for item in results:
-            if item is None:
+        for key, path in fetched:
+            fl = _safe(glm.read_flashes, path)
+            path.unlink(missing_ok=True)
+            if fl is None:
                 continue
-            key, fl = item
             self.glm_seen.add(key)
             if fl["t"].size == 0:
                 continue
