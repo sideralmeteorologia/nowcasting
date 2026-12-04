@@ -30,12 +30,12 @@ class ReleaseStore:
         self.calls = 0
 
     # --- HTTP com novas tentativas -------------------------------------------------
-    def _req(self, method: str, url: str, ok=(200, 201, 204), **kw) -> requests.Response:
+    def _req(self, method: str, url: str, ok=(200, 201, 204), timeout: float = 120, **kw) -> requests.Response:
         last = None
         for attempt in range(5):
             self.calls += 1
             try:
-                r = self.s.request(method, url, timeout=120, **kw)
+                r = self.s.request(method, url, timeout=timeout, **kw)
             except requests.RequestException as exc:
                 last = exc
                 time.sleep(min(30, 2 ** attempt))
@@ -96,13 +96,14 @@ class ReleaseStore:
         if name in self.assets:
             self.delete(name)
         url = f"{UPLOADS}/repos/{self.repo}/releases/{self.release_id}/assets"
-        r = self._req("POST", url, ok=(201,), params={"name": name}, data=data,
+        timeout = max(120, len(data) / (5 * 1024 * 1024))  # arquivos grandes: ~5 MB/s no pior caso
+        r = self._req("POST", url, ok=(201,), timeout=timeout, params={"name": name}, data=data,
                       headers={"Content-Type": content_type})
         if r.status_code == 422:  # já existe (lista desatualizada): atualiza e tenta de novo
             self.refresh()
             if name in self.assets:
                 self.delete(name)
-            r = self._req("POST", url, ok=(201,), params={"name": name}, data=data,
+            r = self._req("POST", url, ok=(201,), timeout=timeout, params={"name": name}, data=data,
                           headers={"Content-Type": content_type})
         if r.status_code != 201:
             raise RuntimeError(f"upload de {name} falhou: {r.status_code} {r.text[:300]}")

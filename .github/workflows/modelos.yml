@@ -1,0 +1,47 @@
+name: Modelos WRF e globais (pré-processamento para o site)
+
+# Converte uma vez por rodada o que o backend convertia a cada visita:
+# quadros WRF (.npz -> .bin), metadados, grade, hodógrafas e os arquivos dos
+# modelos globais (separados por variável). Só processa o que mudou.
+on:
+  schedule:
+    - cron: "4,19,34,49 * * * *"
+  workflow_dispatch:
+    inputs:
+      only:
+        description: "produtos separados por vírgula (vazio = todos)"
+        required: false
+        default: ""
+
+concurrency:
+  group: modelos-preprocessamento
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  modelos:
+    runs-on: ubuntu-latest
+    timeout-minutes: 200
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Dependências
+        run: pip install -r requirements.txt
+
+      - name: Converter e publicar
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          MODELOS_MAX_SECONDS: ${{ vars.MODELOS_MAX_SECONDS || '10200' }}
+        run: |
+          if [ -n "${{ inputs.only }}" ]; then
+            python -m nowcast.modelos --only "${{ inputs.only }}"
+          else
+            python -m nowcast.modelos
+          fi
