@@ -426,15 +426,70 @@ class RadarIngest:
         return 1
 
     # ---------- estações
+    # Aeródromos (METAR) da América Latina, como em estacoes-sideral.html, pela API
+    # pública da NOAA (aviationweather.gov, já decodificada), e pluviômetros
+    # CEMADEN/ANA do backend Sideral para a chuva acumulada.
+    METAR_BOXES = [(-60, -120, -25, -30), (-25, -120, 5, -30), (5, -120, 33, -30)]
+
+    def metar_rows(self) -> list[dict]:
+        rows = {}
+        for la0, lo0, la1, lo1 in self.METAR_BOXES:
+            try:
+                data = _get(f"https://aviationweather.gov/api/data/metar?bbox={la0},{lo0},{la1},{lo1}&format=json&hours=2", timeout=60).json()
+            except Exception as exc:
+                log(f"METAR {la0},{lo0}: {exc}")
+                continue
+            for m in data or []:
+                icao = m.get("icaoId")
+                t = m.get("obsTime")
+                if not icao or m.get("lat") is None or not t:
+                    continue
+                if icao in rows and rows[icao]["obsTime"] >= t:
+                    continue
+                rows[icao] = m
+        out = []
+        for icao, m in rows.items():
+            temp, dewp = m.get("temp"), m.get("dewp")
+            rh = None
+            if isinstance(temp, (int, float)) and isinstance(dewp, (int, float)):
+                import math
+                rh = round(100 * math.exp(17.625 * dewp / (243.04 + dewp)) / math.exp(17.625 * temp / (243.04 + temp)), 1)
+            kt = lambda v: round(v * 1.852, 1) if isinstance(v, (int, float)) else None
+            vis = m.get("visib")
+            if isinstance(vis, str):
+                vis = 10.0 if vis.strip().startswith("10") or vis.strip().endswith("+") else None
+            vis_km = round(vis * 1.609, 1) if isinstance(vis, (int, float)) else None
+            out.append({
+                "id": f"METAR:{icao}", "network": "METAR", "code": icao, "name": (m.get("name") or icao).split(",")[0].strip(),
+                "uf": None, "lat": m["lat"], "lon": m["lon"], "observedAt": iso(m["obsTime"]),
+                "temperature": temp, "humidity": rh, "pressure": m.get("altim"), "dewpoint": dewp,
+                "windSpeed": kt(m.get("wspd")), "windGust": kt(m.get("wgst")),
+                "windDirection": m.get("wdir") if isinstance(m.get("wdir"), (int, float)) else None,
+                "rain1h": None, "rain24h": None, "riverLevel": None, "visibility": vis_km,
+                "weather": m.get("wxString"), "flightCategory": m.get("fltCat"), "kind": "metar",
+            })
+        return out
+
     def stations_cycle(self) -> int:
         if time.time() - self.last_stations < 600:
             return 0
-        j = _get(f"{BACKEND}/api/estacoes/sideral", timeout=120).json()
+        rows = self.metar_rows()
+        src = {"METAR": {"count": len(rows), "ok": bool(rows)}}
+        try:
+            j = _get(f"{BACKEND}/api/estacoes/sideral", timeout=120).json()
+            pluv = [s for s in j.get("stations") or [] if s.get("network") in ("CEMADEN", "ANA", "CEMADEN-HIDRO", "INMET", "DCRS")
+                    and s.get("lat") is not None and (s.get("rain24h") is not None or s.get("rain1h") is not None or s.get("temperature") is not None)]
+            for s in pluv:
+                s["kind"] = "auto" if s.get("temperature") is not None else "pluvio"
+            rows += pluv
+            for k, v in (j.get("sources") or {}).items():
+                if k != "METAR":
+                    src[k] = {"count": v.get("count"), "ok": not v.get("error")}
+        except Exception as exc:
+            log(f"estações do backend: {exc}")
         keys = ["id", "network", "code", "name", "uf", "lat", "lon", "observedAt", "temperature", "humidity", "pressure", "dewpoint",
-                "windSpeed", "windGust", "windDirection", "rain1h", "rain24h", "riverLevel"]
-        rows = [[s.get(k) for k in keys] for s in j.get("stations") or [] if s.get("lat") is not None and s.get("lon") is not None]
-        src = {k: {"count": v.get("count"), "ok": not v.get("error")} for k, v in (j.get("sources") or {}).items()}
-        payload = {"updated": iso(time.time()), "fields": keys, "rows": rows, "sources": src}
+                "windSpeed", "windGust", "windDirection", "rain1h", "rain24h", "riverLevel", "visibility", "weather", "flightCategory", "kind"]
+        payload = {"updated": iso(time.time()), "fields": keys, "rows": [[r.get(k) for k in keys] for r in rows], "sources": src}
         self.store.put("stations.json.gz", gzip.compress(json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode(), 6, mtime=0), "application/gzip")
         self.last_stations = time.time()
         return len(rows)
