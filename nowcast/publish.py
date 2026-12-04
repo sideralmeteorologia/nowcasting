@@ -61,7 +61,7 @@ class ReleaseStore:
         if r.status_code == 404:
             r = self._req("POST", f"{API}/repos/{self.repo}/releases", json={
                 "tag_name": self.tag,
-                "name": "Dados de nowcasting (GOES-19 ABI + GLM)",
+                "name": "Dados de nowcasting (" + self.tag + ")",
                 "body": "Quadros recentes gerados automaticamente. Janela móvel: arquivos antigos são apagados.",
                 "prerelease": True,
                 "make_latest": "false",

@@ -22,6 +22,7 @@ import numpy as np
 from . import abi, config, glm, s3
 from .goes_grid import target_axes
 from .publish import LocalStore, ReleaseStore
+from .radar import RadarIngest
 
 MANIFEST = "manifest.json"
 ASSET_RE = re.compile(r"^(sat_\d{12}_C\d{2}_(lo|hi)\.png|glm_\d{12}\.bin\.gz)$")
@@ -57,8 +58,14 @@ def log(msg: str) -> None:
 
 
 class Nowcast:
-    def __init__(self, store, workdir: Path):
+    def __init__(self, store, workdir: Path, radar_store=None):
         self.store = store
+        self.radar = None
+        if radar_store is not None:
+            radar_store.open()
+            self.radar = RadarIngest(radar_store)
+            self.radar.load()
+        self.last_radar = 0.0
         self.work = workdir
         self.manifest: dict = {}
         self.glm_seen: set[str] = set()
@@ -320,9 +327,11 @@ class Nowcast:
         log(f"[glm] recuperação: {n} flashes; {glm.STATS}")
         self.mark_glm_complete()
         self.glm_publish()
+        self.radar_cycle(force=True)
         self.abi_cycle(backfill=config.BACKFILL_FRAMES)
         if mode == "once":
             self.save()
+            self.radar_cycle(force=True, flush_only=True)
             return
         while time.time() - t_start < max_seconds:
             loop_t = time.time()
@@ -332,6 +341,7 @@ class Nowcast:
                     self.mark_glm_complete()
                 if time.time() - self.last_glm_publish >= config.GLM_PUBLISH_SECONDS:
                     self.glm_publish()
+                self.radar_cycle()
                 self.abi_cycle()
             except Exception:
                 log(f"[loop] erro:\n{traceback.format_exc()}")
@@ -340,7 +350,20 @@ class Nowcast:
                 time.sleep(min(sleep, max(0, max_seconds - (time.time() - t_start))))
         self.glm_publish()
         self.save()
+        self.radar_cycle(force=True, flush_only=True)
         log(f"[fim] tempo esgotado ({max_seconds:.0f}s); chamadas à API: {getattr(self.store, 'calls', 0)}")
+
+    def radar_cycle(self, force=False, flush_only=False) -> None:
+        if not self.radar:
+            return
+        try:
+            if not flush_only and (force or time.time() - self.last_radar >= 120):
+                self.last_radar = time.time()
+                self.radar.cycle()
+            if force:
+                self.radar.flush(force=True)
+        except Exception:
+            log(f"[radar] erro:\n{traceback.format_exc()}")
 
     def mark_glm_complete(self) -> None:
         # Arquivos chegam com ~1 min de atraso: considera completo até 2 min atrás.
@@ -360,11 +383,15 @@ def main(argv=None) -> None:
     ap.add_argument("--mode", choices=("loop", "once"), default="loop")
     ap.add_argument("--max-seconds", type=float, default=10200)
     ap.add_argument("--local", type=Path, help="grava numa pasta em vez da release (teste)")
+    ap.add_argument("--no-radar", action="store_true", help="não processa radares e estações")
     args = ap.parse_args(argv)
     work = Path(tempfile.mkdtemp(prefix="nowcast-"))
     try:
         store = LocalStore(args.local) if args.local else ReleaseStore()
-        Nowcast(store, work).run(args.mode, args.max_seconds)
+        rstore = None
+        if not args.no_radar:
+            rstore = LocalStore(Path(args.local) / "radar") if args.local else ReleaseStore(tag="nowcast-radar")
+        Nowcast(store, work, rstore).run(args.mode, args.max_seconds)
     finally:
         shutil.rmtree(work, ignore_errors=True)
 

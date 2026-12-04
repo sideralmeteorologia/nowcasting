@@ -1,0 +1,468 @@
+"""Radares e estações pré-processados no GitHub para o nowcasting.
+
+Fontes:
+  CPTEC/INPE (direto): imagens por radar e produto; as cores são convertidas no
+      valor físico pela legenda oficial e gravadas como PNG em tons de cinza.
+  REDEMET, SIMEPAR e IPMet (via backend Sideral): imagens com as cores originais
+      (sem legenda pública); o histórico é guardado aqui, a cada consulta.
+  Estações (via backend Sideral): JSON compacto.
+
+Cada janela de 10 min de cada fonte/produto vira um pacote "RPK1" com várias
+imagens (economiza chamadas à API do GitHub); o índice fica em radar.json.
+"""
+from __future__ import annotations
+
+import gzip
+import io
+import json
+import struct
+import time
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from urllib.parse import quote
+
+import numpy as np
+import requests
+from PIL import Image
+
+CPTEC = "https://nowcasting.cptec.inpe.br/api/v1"
+BACKEND = "https://sideral-backend.onrender.com"
+LEGENDS = json.loads((Path(__file__).with_name("radar_legends.json")).read_text(encoding="utf-8"))
+CPTEC_PRODUCTS = ["cappi3km", "ppicz", "ppivr", "vil", "dvil", "echotop20dbz", "echotop35dbz", "waldvogel", "chuva24h"]
+WINDOW_HOURS = 3.0
+SLOT = 600
+SIMEPAR_BOUNDS = [-57.0, -29.2, -45.5, -20.5]
+SIMEPAR_SITE = {"id": "simepar-cascavel", "name": "Cascavel/PR", "network": "SIMEPAR", "lon": -53.4567, "lat": -24.9558}
+IPMET_BOUNDS = [-55.876, -26.4, -44.516, -18.08]
+IPMET_SITES = [
+    {"id": "ipmet-bauru", "name": "Bauru/SP", "network": "IPMET", "lon": -49.027213, "lat": -22.358252},
+    {"id": "ipmet-prudente", "name": "Presidente Prudente/SP", "network": "IPMET", "lon": -51.3742, "lat": -22.175057},
+]
+
+_s = requests.Session()
+_s.headers["User-Agent"] = "sideral-nowcasting/1.0 (+https://github.com/sideralmeteorologia/nowcasting)"
+_CPTEC_H = {"Origin": "https://nowcasting.cptec.inpe.br", "Referer": "https://nowcasting.cptec.inpe.br/"}
+
+
+def log(msg: str) -> None:
+    print(f"{datetime.now(timezone.utc):%H:%M:%S} [radar] {msg}", flush=True)
+
+
+def _get(url: str, *, cptec=False, timeout=40, tries=3, **kw) -> requests.Response:
+    last = None
+    for i in range(tries):
+        try:
+            r = _s.get(url, headers=_CPTEC_H if cptec else None, timeout=timeout, **kw)
+            if r.status_code == 200:
+                return r
+            last = RuntimeError(f"HTTP {r.status_code} {url[:120]}")
+            if r.status_code in (400, 401, 403, 404):
+                break
+        except requests.RequestException as exc:
+            last = exc
+        time.sleep(2 * (i + 1))
+    raise last
+
+
+def slot_key(t: float) -> str:
+    return datetime.fromtimestamp(int(t // SLOT * SLOT), tz=timezone.utc).strftime("%Y%m%d%H%M")
+
+
+def iso(t: float) -> str:
+    return datetime.fromtimestamp(t, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def parse_time(s: str) -> float | None:
+    s = str(s or "").strip().replace(" ", "T")
+    if not s:
+        return None
+    if not s.endswith("Z") and "+" not in s[10:] and "-" not in s[10:]:
+        s += "Z"
+    try:
+        return datetime.fromisoformat(s.replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+
+
+# ------------------------------------------------------------------ cores -> valores
+class Decoder:
+    def __init__(self, product: str):
+        p = LEGENDS[product]
+        self.p = p
+        self.rgb = np.array([[int(c[1:3], 16), int(c[3:5], 16), int(c[5:7], 16)] for _, c in p["legend"]], dtype=np.int32)
+        self.vals = np.array([v for v, _ in p["legend"]], dtype=np.float64)
+        self.lo, self.hi = float(self.vals[0]), float(self.vals[-1])
+        self.cache: dict[int, int] = {}
+
+    def __call__(self, rgba: np.ndarray) -> np.ndarray:
+        h, w, _ = rgba.shape
+        out = np.zeros((h, w), dtype=np.uint8)
+        op = rgba[..., 3] > 60
+        if not op.any():
+            return out
+        px = rgba[op][:, :3].astype(np.int32)
+        keys = (px[:, 0] << 16) | (px[:, 1] << 8) | px[:, 2]
+        uniq, inv = np.unique(keys, return_inverse=True)
+        codes = np.zeros(len(uniq), dtype=np.uint8)
+        for i, k in enumerate(uniq):
+            k = int(k)
+            c = self.cache.get(k)
+            if c is None:
+                r, g, b = k >> 16, (k >> 8) & 255, k & 255
+                d = ((self.rgb - [r, g, b]) ** 2).sum(axis=1)
+                j = int(d.argmin())
+                white = r > 240 and g > 240 and b > 240 and not self.p.get("velocity")
+                v = self.vals[j]
+                c = 0 if (d[j] > 3600 or white or v < self.p["min"]) else 1 + int(round((v - self.lo) / (self.hi - self.lo) * 254))
+                self.cache[k] = c
+            codes[i] = c
+        out[op] = codes[inv]
+        return out
+
+
+DECODERS = {k: Decoder(k) for k in LEGENDS}
+
+
+def png_gray(a: np.ndarray) -> bytes:
+    b = io.BytesIO()
+    Image.fromarray(np.ascontiguousarray(a, dtype=np.uint8)).save(b, format="PNG", compress_level=7)
+    return b.getvalue()
+
+
+def png_rgba(a: np.ndarray) -> bytes:
+    b = io.BytesIO()
+    Image.fromarray(np.ascontiguousarray(a, dtype=np.uint8), "RGBA").save(b, format="PNG", compress_level=7)
+    return b.getvalue()
+
+
+def load_rgba(data: bytes) -> np.ndarray:
+    return np.array(Image.open(io.BytesIO(data)).convert("RGBA"))
+
+
+# ------------------------------------------------------------------ pacote RPK1
+def pack(items: list[dict]) -> bytes:
+    """RPK1 | u32 tamanho do JSON | JSON {items:[..., offset, length]} | alinhamento 4 | PNGs."""
+    blobs, meta, off = [], [], 0
+    for it in items:
+        data = it["png"]
+        m = {k: v for k, v in it.items() if k != "png"}
+        m["offset"], m["length"] = off, len(data)
+        meta.append(m)
+        blobs.append(data)
+        off += len(data)
+    header = json.dumps({"items": meta}, ensure_ascii=False, separators=(",", ":")).encode()
+    body = bytearray(b"RPK1" + struct.pack("<I", len(header)) + header)
+    while len(body) % 4:
+        body.append(0)
+    for b in blobs:
+        body += b
+    return bytes(body)
+
+
+def unpack(data: bytes) -> list[dict]:
+    assert data[:4] == b"RPK1"
+    n = struct.unpack("<I", data[4:8])[0]
+    meta = json.loads(data[8:8 + n])["items"]
+    base = 8 + n
+    base += (-base) % 4
+    for m in meta:
+        m["png"] = data[base + m["offset"]: base + m["offset"] + m["length"]]
+    return meta
+
+
+# ------------------------------------------------------------------ estado
+class RadarIngest:
+    def __init__(self, store):
+        self.store = store
+        self.index: dict = {}
+        self.packs: dict[str, dict[str, dict]] = {}   # nome do pacote -> {id do radar: item}
+        self.dirty: set[str] = set()
+        self.cptec_catalog: list[dict] = []
+        self.cptec_version = None
+        self.catalog_at = 0.0
+        self.seen: set[tuple] = set()
+        self.last_upload = 0.0
+        self.last_stations = 0.0
+
+    # ---------- índice
+    def load(self) -> None:
+        raw = self.store.get("radar.json")
+        if raw:
+            try:
+                self.index = json.loads(raw)
+            except ValueError:
+                self.index = {}
+        self.index.setdefault("packs", {})
+        # recarrega o conteúdo dos pacotes ainda abertos (últimos 30 min) para não perder imagens
+        cut = slot_key(time.time() - 1800)
+        for name, info in self.index["packs"].items():
+            if info.get("slot", "") >= cut and name in self.store.assets:
+                try:
+                    items = unpack(self.store.get(name))
+                    self.packs[name] = {it["id"]: it for it in items}
+                    for it in items:
+                        self.seen.add((it["src"], it["id"], it.get("product"), it["t"]))
+                except Exception as exc:  # pacote corrompido: recomeça
+                    log(f"pacote {name} ignorado: {exc}")
+
+    def add(self, src: str, product: str, item: dict) -> None:
+        key = (src, item["id"], product, item["t"])
+        if key in self.seen:
+            return
+        self.seen.add(key)
+        name = f"rpk_{src}_{product}_{slot_key(item['t'])}.bin"
+        pk = self.packs.setdefault(name, {})
+        old = pk.get(item["id"])
+        if old and old["t"] >= item["t"]:
+            return
+        pk[item["id"]] = item
+        self.dirty.add(name)
+
+    def flush(self, force=False) -> int:
+        if not self.dirty or (not force and time.time() - self.last_upload < 240):
+            return 0
+        n = 0
+        for name in sorted(self.dirty):
+            items = list(self.packs[name].values())
+            data = pack(items)
+            self.store.put(name, data, "application/octet-stream")
+            parts = name[4:-4].split("_")
+            self.index["packs"][name] = {
+                "src": parts[0], "product": parts[1], "slot": parts[2], "bytes": len(data),
+                "v": int(time.time()), "items": [[it["id"], int(it["t"])] for it in items],
+            }
+            n += 1
+        self.dirty.clear()
+        self.prune()
+        self.index["updated"] = iso(time.time())
+        self.index["products"] = {k: {"label": v["label"], "short": v["short"], "unit": v["unit"],
+                                      "lo": v["legend"][0][0], "hi": v["legend"][-1][0], "min": v["min"],
+                                      "dbz": v["dbz"], "velocity": v["velocity"]} for k, v in LEGENDS.items()}
+        self.index["sites"] = self.sites()
+        self.store.put("radar.json", json.dumps(self.index, ensure_ascii=False, separators=(",", ":")).encode(), "application/json")
+        self.last_upload = time.time()
+        return n
+
+    def prune(self) -> None:
+        cut = slot_key(time.time() - WINDOW_HOURS * 3600)
+        for name in [n for n, i in self.index["packs"].items() if i["slot"] < cut]:
+            self.store.delete(name)
+            self.index["packs"].pop(name, None)
+            self.packs.pop(name, None)
+        for name in [n for n in self.store.assets if n.startswith("rpk_") and n not in self.index["packs"]]:
+            self.store.delete(name)
+        old = slot_key(time.time() - 1800)
+        for name in [n for n in self.packs if self.index["packs"].get(n, {}).get("slot", "9") < old]:
+            self.packs.pop(name, None)  # libera memória dos pacotes fechados
+
+    def sites(self) -> list[dict]:
+        now = time.time()
+        out = []
+        for r in self.cptec_catalog:
+            latest = max((p["latest"] for p in r["products"].values()), default=0)
+            age = (now - latest) / 60
+            out.append({"id": r["id"], "name": r["name"], "network": r["network"], "source": "cptec", "lon": r["lon"], "lat": r["lat"],
+                        "status": "ok" if age < 90 else "late" if age < 360 else "off", "latest": int(latest), "products": sorted(r["products"])})
+        for site in getattr(self, "redemet_sites", []):
+            out.append(site)
+        out.append({**SIMEPAR_SITE, "source": "simepar", "status": "ok" if getattr(self, "simepar_ok", False) else "off", "products": ["cappi3km"]})
+        for s in IPMET_SITES:
+            out.append({**s, "source": "ipmet", "status": "ok" if getattr(self, "ipmet_ok", False) else "off", "products": ["cappi3km"]})
+        return out
+
+    # ---------- CPTEC
+    def cptec_refresh_catalog(self) -> None:
+        if time.time() - self.catalog_at < 900 and self.cptec_catalog:
+            return
+        cat = _get(f"{CPTEC}/paths/catalog", cptec=True).json()
+        src = next((s for s in cat.get("sources", []) if s.get("slug") == "radar"), None)
+        if not src:
+            raise RuntimeError("catálogo do CPTEC sem radares")
+        self.cptec_version = src.get("version")
+        radars: dict[str, dict] = {}
+        for it in src.get("products", []):
+            layer = str(it.get("layer") or it.get("key") or "").replace("/", "~")
+            parts = layer.split("~")
+            if len(parts) != 4 or parts[3] not in LEGENDS:
+                continue
+            b = it.get("bounds")
+            try:
+                w, s, e, n = float(b[0][1]), float(b[0][0]), float(b[1][1]), float(b[1][0])
+            except (TypeError, ValueError, IndexError):
+                continue
+            rid = f"{parts[0]}-{parts[1]}"
+            groups = it.get("groups") or []
+            r = radars.setdefault(rid, {"id": rid, "name": groups[1] if len(groups) > 1 else parts[1],
+                                        "network": (groups[0] if groups else parts[0]).upper(),
+                                        "bounds": [w, s, e, n], "lon": (w + e) / 2, "lat": _merc_mid_lat(s, n), "products": {}})
+            r["products"][parts[3]] = {"layer": layer, "latest": parse_time(it.get("latest_time")) or 0}
+        self.cptec_catalog = sorted(radars.values(), key=lambda r: r["name"])
+        self.catalog_at = time.time()
+
+    def cptec_cycle(self) -> int:
+        self.cptec_refresh_catalog()
+        now = time.time()
+        jobs = []
+        for r in self.cptec_catalog:
+            for prod in CPTEC_PRODUCTS:
+                p = r["products"].get(prod)
+                if p and now - p["latest"] < WINDOW_HOURS * 3600:
+                    jobs.append((r, prod, p))
+
+        def times(job):
+            r, prod, p = job
+            j = _get(f"{CPTEC}/paths/radar/layers/{quote(p['layer'], safe='')}/times", cptec=True, timeout=25).json()
+            ts = sorted(t for t in (parse_time(x) for x in (j.get("times") or [])) if t and now - t < WINDOW_HOURS * 3600)
+            return [(r, prod, p, t) for t in ts if ("cptec", r["id"], prod, int(t)) not in self.seen]
+
+        with ThreadPoolExecutor(8) as pool:
+            todo = [x for lst in pool.map(lambda j: _safe(times, j) or [], jobs) for x in lst]
+
+        def frame(x):
+            r, prod, p, t = x
+            stamp = datetime.fromtimestamp(t, tz=timezone.utc).strftime("%Y%m%d%H%M")
+            data = _get(f"{CPTEC}/paths/frames/radar/{quote(p['layer'], safe='')}/{stamp}/full?v={self.cptec_version}", cptec=True, timeout=40).content
+            codes = DECODERS[prod](load_rgba(data))
+            dec = DECODERS[prod]
+            return prod, {"id": r["id"], "src": "cptec", "kind": "value", "product": prod, "t": int(t),
+                          "name": r["name"], "network": r["network"], "bounds": r["bounds"], "site": [r["lon"], r["lat"]],
+                          "lo": dec.lo, "hi": dec.hi, "w": int(codes.shape[1]), "h": int(codes.shape[0]), "png": png_gray(codes)}
+
+        n = 0
+        with ThreadPoolExecutor(8) as pool:
+            for res in pool.map(lambda x: _safe(frame, x), todo):
+                if res:
+                    self.add("cptec", res[0], res[1])
+                    n += 1
+        # atualiza a idade dos radares (o catálogo só é relido a cada 15 min)
+        for r, prod, p, t in todo:
+            p["latest"] = max(p["latest"], t)
+        return n
+
+    # ---------- REDEMET, SIMEPAR, IPMet (pelo backend Sideral)
+    def redemet_cycle(self) -> int:
+        j = _get(f"{BACKEND}/api/redemet/radar?product=maxcappi&anima=1", timeout=60).json()
+        if not j.get("status"):
+            raise RuntimeError(j.get("error") or "REDEMET indisponível")
+        frames = (j.get("data") or {}).get("radar") or []
+        items = {}
+        for fr in frames:
+            for it in fr:
+                if it.get("path") and it.get("path") != "null":
+                    t = parse_time(it.get("data"))
+                    if t and (it["localidade"] not in items or items[it["localidade"]][0] < t):
+                        items[it["localidade"]] = (t, it)
+        self.redemet_sites = []
+        now = time.time()
+        todo = []
+        for loc, (t, it) in items.items():
+            rid = f"redemet-{loc}"
+            self.redemet_sites.append({"id": rid, "name": str(it.get("nome") or loc).replace("Radar - ", ""), "network": "REDEMET", "source": "redemet",
+                                       "lon": float(it["lon_center"]), "lat": float(it["lat_center"]), "status": "ok" if now - t < 3600 else "late",
+                                       "latest": int(t), "products": ["cappi3km"]})
+            if ("redemet", rid, "cappi3km", int(t)) not in self.seen and now - t < WINDOW_HOURS * 3600:
+                todo.append((rid, t, it))
+
+        def fetch(x):
+            rid, t, it = x
+            data = _get(f"{BACKEND}/api/redemet/image?url={quote(it['path'], safe='')}", timeout=60).content
+            img = Image.open(io.BytesIO(data))
+            return {"id": rid, "src": "redemet", "kind": "rgba", "product": "cappi3km", "t": int(t), "name": str(it.get("nome") or rid).replace("Radar - ", ""),
+                    "network": "REDEMET", "bounds": [float(it["lon_min"]), float(it["lat_min"]), float(it["lon_max"]), float(it["lat_max"])],
+                    "site": [float(it["lon_center"]), float(it["lat_center"])], "polar": True, "w": img.width, "h": img.height, "png": data}
+
+        n = 0
+        with ThreadPoolExecutor(6) as pool:
+            for res in pool.map(lambda x: _safe(fetch, x), todo):
+                if res:
+                    self.add("redemet", "cappi3km", res)
+                    n += 1
+        return n
+
+    def simepar_cycle(self) -> int:
+        j = _get(f"{BACKEND}/api/simepar/meta", timeout=60).json()
+        frames = sorted(((parse_time(f.get("date")), f.get("frame")) for f in j.get("frames") or []), key=lambda x: x[0] or 0)
+        frames = [f for f in frames if f[0]]
+        self.simepar_ok = bool(frames)
+        if not frames:
+            return 0
+        t, fr = frames[-1]
+        if ("simepar", SIMEPAR_SITE["id"], "cappi3km", int(t)) in self.seen:
+            return 0
+        a = load_rgba(_get(f"{BACKEND}/api/simepar/image?frame={fr}", timeout=60).content)
+        r, g, b = (a[..., i].astype(np.int32) for i in range(3))
+        mx, mn = np.maximum(np.maximum(r, g), b), np.minimum(np.minimum(r, g), b)
+        sp = mx - mn
+        H, W = r.shape
+        yy, xx = np.mgrid[0:H, 0:W]
+        echo = (~((xx > W * 0.62) & (yy > H * 0.87))) & (mx >= 105) & (sp >= 58) & (
+            ((g > 125) & (g > r * 1.38) & (g > b * 1.32)) | ((r > 135) & (g > 88) & (b < np.minimum(r, g) * 0.58)) |
+            ((r > 150) & (r > g * 1.55) & (r > b * 1.2)) | ((r > 125) & (b > 90) & (g < np.minimum(r, b) * 0.68)))
+        a[..., 3] = np.where(echo, 255, 0).astype(np.uint8)
+        self.add("simepar", "cappi3km", {"id": SIMEPAR_SITE["id"], "src": "simepar", "kind": "rgba", "product": "cappi3km", "t": int(t),
+                                         "name": SIMEPAR_SITE["name"], "network": "SIMEPAR", "bounds": SIMEPAR_BOUNDS,
+                                         "site": [SIMEPAR_SITE["lon"], SIMEPAR_SITE["lat"]], "polar": True, "w": W, "h": H, "png": png_rgba(a)})
+        return 1
+
+    def ipmet_cycle(self) -> int:
+        m = _get(f"{BACKEND}/api/ipmet/meta", timeout=60).json()
+        self.ipmet_ok = bool(m.get("available"))
+        t = parse_time(m.get("scanTime"))
+        if not self.ipmet_ok or not t or ("ipmet", "ipmet", "cappi3km", int(t)) in self.seen:
+            return 0
+        import math
+        R = 6378137.0
+        mx = lambda lon: math.radians(lon) * R
+        my = lambda lat: R * math.log(math.tan(math.pi / 4 + math.radians(lat) / 2))
+        w, s, e, n = IPMET_BOUNDS
+        q = {"service": "WMS", "version": "1.1.1", "request": "GetMap", "layers": "merged", "styles": "", "format": "image/png",
+             "transparent": "true", "srs": "EPSG:900913", "width": "1600", "height": "1600", "bbox": f"{mx(w)},{my(s)},{mx(e)},{my(n)}"}
+        data = _get(f"{BACKEND}/api/ipmet/wms", params=q, timeout=90).content
+        img = Image.open(io.BytesIO(data))
+        self.add("ipmet", "cappi3km", {"id": "ipmet", "src": "ipmet", "kind": "rgba", "product": "cappi3km", "t": int(t),
+                                       "name": "IPMet (Bauru + Pres. Prudente)", "network": "IPMET", "bounds": IPMET_BOUNDS,
+                                       "site": [-50.2, -22.27], "polar": False, "w": img.width, "h": img.height, "png": data})
+        return 1
+
+    # ---------- estações
+    def stations_cycle(self) -> int:
+        if time.time() - self.last_stations < 600:
+            return 0
+        j = _get(f"{BACKEND}/api/estacoes/sideral", timeout=120).json()
+        keys = ["id", "network", "code", "name", "uf", "lat", "lon", "observedAt", "temperature", "humidity", "pressure", "dewpoint",
+                "windSpeed", "windGust", "windDirection", "rain1h", "rain24h", "riverLevel"]
+        rows = [[s.get(k) for k in keys] for s in j.get("stations") or [] if s.get("lat") is not None and s.get("lon") is not None]
+        src = {k: {"count": v.get("count"), "ok": not v.get("error")} for k, v in (j.get("sources") or {}).items()}
+        payload = {"updated": iso(time.time()), "fields": keys, "rows": rows, "sources": src}
+        self.store.put("stations.json.gz", gzip.compress(json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode(), 6, mtime=0), "application/gzip")
+        self.last_stations = time.time()
+        return len(rows)
+
+    def cycle(self) -> None:
+        for name, fn in (("cptec", self.cptec_cycle), ("redemet", self.redemet_cycle), ("simepar", self.simepar_cycle),
+                         ("ipmet", self.ipmet_cycle), ("estações", self.stations_cycle)):
+            t0 = time.time()
+            try:
+                n = fn()
+                if n:
+                    log(f"{name}: {n} novos em {time.time() - t0:.0f}s")
+            except Exception as exc:
+                log(f"{name} falhou: {exc}")
+        up = self.flush()
+        if up:
+            log(f"{up} pacotes publicados")
+
+
+def _merc_mid_lat(s: float, n: float) -> float:
+    import math
+    y = lambda lat: math.log(math.tan(math.pi / 4 + math.radians(lat) / 2))
+    return math.degrees(2 * math.atan(math.exp((y(s) + y(n)) / 2)) - math.pi / 2)
+
+
+def _safe(fn, x):
+    try:
+        return fn(x)
+    except Exception as exc:
+        log(f"falha: {str(exc)[:160]}")
+        return None

@@ -182,7 +182,7 @@ def test_main_end_to_end(tmp_path, monkeypatch):
     monkeypatch.setattr(s3, "download", fake_download)
 
     out = tmp_path / "out"
-    main.main(["--mode", "once", "--local", str(out)])
+    main.main(["--mode", "once", "--local", str(out), "--no-radar"])
     m = json.loads((out / "manifest.json").read_text())
     assert len(m["frames"]) == 1
     f = m["frames"][0]
@@ -192,6 +192,26 @@ def test_main_end_to_end(tmp_path, monkeypatch):
     assert m["glm"] and m["glm"][-1]["n"] == 2
     assert (out / f"glm_{m['glm'][-1]['key']}.bin.gz").exists()
     # segunda execução não duplica nem apaga
-    main.main(["--mode", "once", "--local", str(out)])
+    main.main(["--mode", "once", "--local", str(out), "--no-radar"])
     m2 = json.loads((out / "manifest.json").read_text())
     assert len(m2["frames"]) == 1 and m2["glm"][-1]["n"] == 2
+
+
+def test_radar_decoder_and_pack():
+    from nowcast import radar
+    leg = radar.LEGENDS["cappi3km"]["legend"]
+    col = {v: c for v, c in leg}
+    a = np.zeros((2, 3, 4), dtype=np.uint8)
+    def put(y, x, v):
+        c = col[v]
+        a[y, x] = [int(c[1:3], 16), int(c[3:5], 16), int(c[5:7], 16), 255]
+    put(0, 0, 40); put(0, 1, 3); put(1, 2, 72)
+    codes = radar.DECODERS["cappi3km"](a)
+    lo, hi = leg[0][0], leg[-1][0]
+    val = lambda c: lo + (c - 1) / 254 * (hi - lo)
+    assert abs(val(codes[0, 0]) - 40) < 0.3
+    assert codes[0, 1] == 0 and codes[1, 0] == 0
+    assert abs(val(codes[1, 2]) - 72) < 0.3
+    items = [{"id": "x", "t": 1, "png": b"abc"}, {"id": "y", "t": 2, "png": b"defgh"}]
+    back = radar.unpack(radar.pack(items))
+    assert [b["png"] for b in back] == [b"abc", b"defgh"] and back[1]["id"] == "y"
