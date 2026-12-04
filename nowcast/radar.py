@@ -125,6 +125,54 @@ class Decoder:
 DECODERS = {k: Decoder(k) for k in LEGENDS}
 
 
+class RedemetDecoder:
+    """Legenda do site da REDEMET (barra .rc-dbz-barra): gradientes por faixa de dBZ."""
+    SEGMENTS = [(0, 20, "#75ffff", "#0000f6"), (20, 30, "#00ff00", "#009900"), (30, 45, "#ffff00", "#ff9900"),
+                (45, 63, "#ff0000", "#c40001"), (63, 75, "#ff00ff", "#9758c9")]
+    lo, hi = 0.0, 75.0
+
+    def __init__(self):
+        vals, cols = [], []
+        for a, b, c0, c1 in self.SEGMENTS:
+            c0 = np.array([int(c0[i:i + 2], 16) for i in (1, 3, 5)], float)
+            c1 = np.array([int(c1[i:i + 2], 16) for i in (1, 3, 5)], float)
+            for v in np.arange(a, b, 0.25):
+                f = (v - a) / (b - a)
+                vals.append(v)
+                cols.append(c0 + (c1 - c0) * f)
+        self.vals = np.array(vals)
+        self.rgb = np.array(cols)
+        self.cache: dict[int, int] = {}
+
+    def __call__(self, rgba: np.ndarray) -> np.ndarray:
+        h, w, _ = rgba.shape
+        out = np.zeros((h, w), dtype=np.uint8)
+        op = rgba[..., 3] > 60
+        if not op.any():
+            return out
+        px = rgba[op][:, :3].astype(np.int32)
+        keys = (px[:, 0] << 16) | (px[:, 1] << 8) | px[:, 2]
+        uniq, inv = np.unique(keys, return_inverse=True)
+        codes = np.zeros(len(uniq), dtype=np.uint8)
+        for i, k in enumerate(uniq):
+            k = int(k)
+            c = self.cache.get(k)
+            if c is None:
+                rgb = np.array([k >> 16, (k >> 8) & 255, k & 255], float)
+                d = ((self.rgb - rgb) ** 2).sum(axis=1)
+                j = int(d.argmin())
+                sat = rgb.max() - rgb.min()
+                # cinzas (fora da legenda: eco fraco/clutter) e cores distantes viram "sem dado"
+                c = 0 if (d[j] > 2500 or sat < 40) else 1 + int(round((self.vals[j] - self.lo) / (self.hi - self.lo) * 254))
+                self.cache[k] = c
+            codes[i] = c
+        out[op] = codes[inv]
+        return out
+
+
+REDEMET_DECODER = RedemetDecoder()
+
+
 def png_gray(a: np.ndarray) -> bytes:
     b = io.BytesIO()
     Image.fromarray(np.ascontiguousarray(a, dtype=np.uint8)).save(b, format="PNG", compress_level=7)
@@ -203,7 +251,8 @@ class RadarIngest:
                     items = unpack(self.store.get(name))
                     self.packs[name] = {it["id"]: it for it in items}
                     for it in items:
-                        self.seen.add((it["src"], it["id"], it.get("product"), it["t"]))
+                        if not (it["src"] == "redemet" and it.get("kind") == "rgba"):  # refaz as antigas em cores originais
+                            self.seen.add((it["src"], it["id"], it.get("product"), it["t"]))
                 except Exception as exc:  # pacote corrompido: recomeça
                     log(f"pacote {name} ignorado: {exc}")
 
@@ -215,7 +264,7 @@ class RadarIngest:
         name = f"rpk_{src}_{product}_{slot_key(item['t'])}.bin"
         pk = self.packs.setdefault(name, {})
         old = pk.get(item["id"])
-        if old and old["t"] >= item["t"]:
+        if old and old["t"] > item["t"]:
             return
         pk[item["id"]] = item
         self.dirty.add(name)
@@ -343,39 +392,48 @@ class RadarIngest:
 
     # ---------- REDEMET, SIMEPAR, IPMet (pelo backend Sideral)
     def redemet_cycle(self) -> int:
-        j = _get(f"{BACKEND}/api/redemet/radar?product=maxcappi&anima=1", timeout=60).json()
+        """API pública do site da REDEMET (sem chave), com as últimas imagens de cada radar."""
+        try:
+            j = _get("https://redemet.decea.mil.br/redemet-api/produtos/radar?tipo=maxcappi&frames=8", timeout=60).json()
+        except Exception as exc:
+            log(f"REDEMET site: {exc}; usando o backend")
+            j = _get(f"{BACKEND}/api/redemet/radar?product=maxcappi&anima=8", timeout=60).json()
         if not j.get("status"):
             raise RuntimeError(j.get("error") or "REDEMET indisponível")
         frames = (j.get("data") or {}).get("radar") or []
-        items = {}
+        latest, todo, now = {}, {}, time.time()
         for fr in frames:
             for it in fr:
-                if it.get("path") and it.get("path") != "null":
-                    t = parse_time(it.get("data"))
-                    if t and (it["localidade"] not in items or items[it["localidade"]][0] < t):
-                        items[it["localidade"]] = (t, it)
-        self.redemet_sites = []
-        now = time.time()
-        todo = []
-        for loc, (t, it) in items.items():
-            rid = f"redemet-{loc}"
-            self.redemet_sites.append({"id": rid, "name": str(it.get("nome") or loc).replace("Radar - ", ""), "network": "REDEMET", "source": "redemet",
-                                       "lon": float(it["lon_center"]), "lat": float(it["lat_center"]), "status": "ok" if now - t < 3600 else "late",
-                                       "latest": int(t), "products": ["cappi3km"]})
-            if ("redemet", rid, "cappi3km", int(t)) not in self.seen and now - t < WINDOW_HOURS * 3600:
-                todo.append((rid, t, it))
+                if not it.get("path") or it.get("path") == "null":
+                    continue
+                t = parse_time(it.get("data"))
+                if not t:
+                    continue
+                loc = it["localidade"]
+                if loc not in latest or latest[loc][0] < t:
+                    latest[loc] = (t, it)
+                rid = f"redemet-{loc}"
+                if ("redemet", rid, "cappi3km", int(t)) not in self.seen and now - t < WINDOW_HOURS * 3600:
+                    todo[(rid, int(t))] = (rid, t, it)
+        self.redemet_sites = [{"id": f"redemet-{loc}", "name": str(it.get("nome") or loc).replace("Radar - ", ""), "network": "REDEMET", "source": "redemet",
+                               "lon": float(it["lon_center"]), "lat": float(it["lat_center"]), "status": "ok" if now - t < 3600 else "late",
+                               "latest": int(t), "products": ["cappi3km"]} for loc, (t, it) in latest.items()]
 
         def fetch(x):
             rid, t, it = x
-            data = _get(f"{BACKEND}/api/redemet/image?url={quote(it['path'], safe='')}", timeout=60).content
-            img = Image.open(io.BytesIO(data))
-            return {"id": rid, "src": "redemet", "kind": "rgba", "product": "cappi3km", "t": int(t), "name": str(it.get("nome") or rid).replace("Radar - ", ""),
+            try:
+                data = _get(it["path"], timeout=60).content
+            except Exception:
+                data = _get(f"{BACKEND}/api/redemet/image?url={quote(it['path'], safe='')}", timeout=60).content
+            codes = REDEMET_DECODER(load_rgba(data))
+            return {"id": rid, "src": "redemet", "kind": "value", "product": "cappi3km", "t": int(t), "name": str(it.get("nome") or rid).replace("Radar - ", ""),
                     "network": "REDEMET", "bounds": [float(it["lon_min"]), float(it["lat_min"]), float(it["lon_max"]), float(it["lat_max"])],
-                    "site": [float(it["lon_center"]), float(it["lat_center"])], "polar": True, "w": img.width, "h": img.height, "png": data}
+                    "site": [float(it["lon_center"]), float(it["lat_center"])], "lo": REDEMET_DECODER.lo, "hi": REDEMET_DECODER.hi,
+                    "w": int(codes.shape[1]), "h": int(codes.shape[0]), "png": png_gray(codes)}
 
         n = 0
         with ThreadPoolExecutor(6) as pool:
-            for res in pool.map(lambda x: _safe(fetch, x), todo):
+            for res in pool.map(lambda x: _safe(fetch, x), todo.values()):
                 if res:
                     self.add("redemet", "cappi3km", res)
                     n += 1

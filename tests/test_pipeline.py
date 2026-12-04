@@ -223,3 +223,16 @@ def test_metar_decode():
     assert d["windDirection"] == 150 and abs(d["windSpeed"] - 22.2) < 0.1 and abs(d["windGust"] - 46.3) < 0.1
     assert d["visibility"] == 10.0 and d["temperature"] == 27 and d["dewpoint"] == -2 and d["pressure"] == 1012
     assert d["weather"] == "-TSRA" and "FEW030" in d["clouds"] and 10 < d["humidity"] < 20
+
+
+def test_redemet_decoder():
+    from nowcast import radar
+    d = radar.REDEMET_DECODER
+    a = np.zeros((1, 4, 4), dtype=np.uint8)
+    a[0, 0] = [0, 255, 0, 255]       # 20 dBZ
+    a[0, 1] = [255, 0, 0, 255]       # 45 dBZ
+    a[0, 2] = [148, 148, 148, 255]   # cinza: sem dado
+    a[0, 3] = [255, 153, 0, 255]     # ~45 (fim do laranja)
+    c = d(a)
+    val = lambda k: d.lo + (k - 1) / 254 * (d.hi - d.lo)
+    assert abs(val(c[0, 0]) - 20) < 0.6 and abs(val(c[0, 1]) - 45) < 0.6 and c[0, 2] == 0 and 43 < val(c[0, 3]) < 45.1
