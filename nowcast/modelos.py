@@ -63,10 +63,13 @@ def _http_get(url: str, timeout=(8, 60)) -> bytes:
         try:
             return _orig_get(url, timeout)
         except FileNotFoundError:
-            _token_ok = False
-            log("token não vale para o raw; seguindo sem ele")
+            pass  # arquivo inexistente ou token recusado: tenta sem o token
         finally:
             A._session.headers.pop("Authorization", None)
+        body = _orig_get(url, timeout)   # se também falhar, o arquivo não existe (token segue valendo)
+        _token_ok = False
+        log("token não vale para o raw; seguindo sem ele")
+        return body
     return _orig_get(url, timeout)
 
 
