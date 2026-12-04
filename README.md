@@ -6,7 +6,7 @@ Processa dados brutos e abertos do satélite **GOES-19** (NOAA, AWS Open Data) p
   (82°O–32°O, 45°S–10°N), reprojetadas para lat/lon regular.
   - `lo`: 0,04° (~4,4 km), todas as bandas, últimas 4 h (animação).
   - `hi`: 0,02° (~2,2 km), bandas C02, C13 e C08, últimos 6 quadros (zoom).
-- **GLM L2 LCFA** (arquivos a cada 20 s): flashes de boa qualidade agrupados em blocos de 10 min, últimas 3 h.
+- **GLM L2 LCFA** (arquivos a cada 20 s): flashes (todos os níveis de qualidade) agrupados em blocos de 10 min, últimas 3 h.
 
 Os arquivos são publicados como assets da release `nowcast-data` (janela móvel, os antigos são apagados),
 e o site os lê pelo Worker (`/api/data/nowcast/...`). As cores, os realces e as composições RGB são

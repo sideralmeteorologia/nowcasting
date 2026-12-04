@@ -24,7 +24,7 @@ def _epoch(units: str, values: np.ndarray) -> np.ndarray:
 
 
 def read_flashes(path: Path) -> dict[str, np.ndarray]:
-    """Flashes de boa qualidade dentro do recorte: t (epoch s), lat, lon, energia (fJ), área (km²)."""
+    """Flashes dentro do recorte (o flag de qualidade do GLM marca metadados degradados, não detecções falsas; todos entram): t (epoch s), lat, lon, energia (fJ), área (km²)."""
     with netCDF4.Dataset(path) as ds:
         ds.set_auto_maskandscale(True)
         if "flash_lat" not in ds.variables or ds.dimensions["number_of_flashes"].size == 0:
@@ -46,7 +46,7 @@ def read_flashes(path: Path) -> dict[str, np.ndarray]:
     inside = (lat >= config.LAT0) & (lat <= config.LAT1) & (lon >= config.LON0) & (lon <= config.LON1)
     STATS["outside"] += int((~inside).sum())
     ok = (
-        np.isfinite(lat) & np.isfinite(lon) & np.isfinite(off) & (qf == 0)
+        np.isfinite(lat) & np.isfinite(lon) & np.isfinite(off)
         & (lat >= config.LAT0) & (lat <= config.LAT1) & (lon >= config.LON0) & (lon <= config.LON1)
     )
     if not ok.any():
