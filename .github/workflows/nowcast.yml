@@ -1,0 +1,59 @@
+name: Nowcasting GOES-19 (satélite e raios)
+
+# Uma execução por vez. No modo "loop" cada execução processa os arquivos novos
+# assim que aparecem no bucket da NOAA e se encerra sozinha após ~2 h 50 min;
+# o agendamento seguinte (que fica na fila) assume logo em seguida.
+# Para voltar a execuções curtas, crie a variável do repositório NOWCAST_MODE=once.
+on:
+  schedule:
+    - cron: "7,22,37,52 * * * *"
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "loop (contínuo até o limite) ou once (uma passada)"
+        required: false
+        default: ""
+
+concurrency:
+  group: nowcast-goes19
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  nowcast:
+    runs-on: ubuntu-latest
+    timeout-minutes: 190
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Dependências
+        run: pip install -r requirements.txt
+
+      - name: Processar GOES-19 ABI + GLM
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          NOWCAST_MODE: ${{ inputs.mode || vars.NOWCAST_MODE || 'loop' }}
+          NOWCAST_MAX_SECONDS: ${{ vars.NOWCAST_MAX_SECONDS || '10200' }}
+        run: python -m nowcast.main --mode "$NOWCAST_MODE" --max-seconds "$NOWCAST_MAX_SECONDS"
+
+      # Repositórios públicos têm o agendamento desativado após 60 dias sem commits.
+      - name: Manter agendamento ativo
+        if: always()
+        run: |
+          last=$(git log -1 --format=%ct)
+          now=$(date +%s)
+          if [ $(( now - last )) -gt $(( 30 * 86400 )) ]; then
+            date -u +%Y-%m-%dT%H:%M:%SZ > .github/keepalive
+            git config user.name "github-actions[bot]"
+            git config user.email "41898283+github-actions[bot]@users.noreply.github.com"
+            git add .github/keepalive
+            git commit -m "manter agendamento ativo"
+            git push
+          fi
