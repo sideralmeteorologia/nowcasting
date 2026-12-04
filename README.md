@@ -30,3 +30,19 @@ assume em seguida. Para execuções curtas, crie a variável do repositório `NO
 
 Teste local sem publicar: `python -m nowcast.main --mode once --local saida/`.
 Testes: `python -m pytest -q`.
+
+## Modelos WRF e globais (`nowcast/modelos.py`)
+
+Workflow **Modelos WRF e globais** (a cada 15 min e a cada mudança do conversor).
+Converte uma vez por rodada, com o mesmo código do backend (`wrf_adapter.py`), o que o
+Render convertia a cada visita, e publica na release `modelos-data`:
+
+- `modelos-a.json` / `modelos-b.json`: ponteiro, gravado alternadamente (sempre há um inteiro);
+- `idx_<produto>_<versão>.json`: índice caminho público → posição no pacote;
+- `mpk_<produto>_<versão>_<n>.bin`: pacotes com quadros WRF `.bin`, metadados, grade,
+  hodógrafas e os arquivos globais separados por variável (formato NWX1).
+
+O Worker do site (`src/lib/edge-models.ts`) lê o índice, busca o trecho com `Range` e, para os
+globais, monta o mesmo binário SDB2 do backend só com as variáveis pedidas (`?sel=`).
+Se algo não estiver na release, a requisição segue para o Render como antes.
+Só o que mudou é reprocessado; arquivos substituídos são apagados 45 min depois.
