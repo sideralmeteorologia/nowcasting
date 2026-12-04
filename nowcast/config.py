@@ -39,7 +39,7 @@ GLM_BIN_SECONDS = 600
 GLM_PUBLISH_SECONDS = int(os.environ.get("NOWCAST_GLM_PUBLISH_SECONDS", "90"))
 POLL_SECONDS = int(os.environ.get("NOWCAST_POLL_SECONDS", "30"))
 # Espera máxima por bandas que faltam antes de publicar o quadro incompleto.
-ABI_COMPLETE_WAIT_SECONDS = 420
+ABI_COMPLETE_WAIT_SECONDS = 900
 BACKFILL_FRAMES = int(os.environ.get("NOWCAST_BACKFILL_FRAMES", "3"))
 
 RELEASE_TAG = os.environ.get("NOWCAST_RELEASE_TAG", "nowcast-data")

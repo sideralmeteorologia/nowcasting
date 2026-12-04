@@ -13,6 +13,7 @@ import numpy as np
 from . import config
 
 LAT_SCALE = 500.0
+STATS = {"files": 0, "total": 0, "bad_quality": 0, "outside": 0, "kept": 0}
 LON_CENTER = -57.5
 
 
@@ -39,12 +40,18 @@ def read_flashes(path: Path) -> dict[str, np.ndarray]:
             qf = np.ma.filled(np.ma.asarray(ds.variables["flash_quality_flag"][:]), 1)
         else:
             qf = np.zeros(lat.shape, dtype=np.int8)
+    STATS["files"] += 1
+    STATS["total"] += int(lat.size)
+    STATS["bad_quality"] += int((qf != 0).sum())
+    inside = (lat >= config.LAT0) & (lat <= config.LAT1) & (lon >= config.LON0) & (lon <= config.LON1)
+    STATS["outside"] += int((~inside).sum())
     ok = (
         np.isfinite(lat) & np.isfinite(lon) & np.isfinite(off) & (qf == 0)
         & (lat >= config.LAT0) & (lat <= config.LAT1) & (lon >= config.LON0) & (lon <= config.LON1)
     )
     if not ok.any():
         return _empty()
+    STATS["kept"] += int(ok.sum())
     t = _epoch(units, off[ok]) if "since" in units else off[ok]
     return {
         "t": t,

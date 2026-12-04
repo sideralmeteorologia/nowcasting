@@ -317,7 +317,7 @@ class Nowcast:
         self.glm_floor = int(glm_since.timestamp())
         log(f"[init] modo={mode}; quadros no manifesto={len(self.manifest['frames'])}; GLM desde {iso(glm_since)}")
         n = self.glm_cycle(glm_since)
-        log(f"[glm] recuperação: {n} flashes")
+        log(f"[glm] recuperação: {n} flashes; {glm.STATS}")
         self.mark_glm_complete()
         self.glm_publish()
         self.abi_cycle(backfill=config.BACKFILL_FRAMES)
