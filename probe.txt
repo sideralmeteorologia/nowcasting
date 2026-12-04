@@ -1,0 +1,31 @@
+=== https://www.smn.gob.ar/radar
+status=403 size=5207 type=text/html; charset=UTF-8
+content-type: text/html; charset=UTF-8
+cf-mitigated: challenge
+server: cloudflare
+cf-ray: a64d72d2cb51f457-SJC
+<!DOCTYPE html><html lang="en-US"><head><title>Just a moment...</title><meta http-equiv="Content-Type" content="text/html; charset=UTF-8"><meta http-equiv="X-UA-Compatible" content="IE=Edge"><meta name="robots" content="noindex,nofollow"><meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="content-security-policy" content="default-src &#39;none&#39;; script-src &#39;nonce-ux4UZhaGFO1HVmA9ebH1UD&#39; &#39;unsafe-eval&#39; https://challenges.cloudflare.com; script-src-attr &#39;none&#39;; style-src &#39;unsafe-inline&#39;; img-src &#39;self&#39; https://challenges
+=== https://estaticos.smn.gob.ar/vmsr/radar/RMA2_240_ZH_CMAX_20241129_105715Z.png
+status=403 size=5418 type=text/html; charset=UTF-8
+content-type: text/html; charset=UTF-8
+cf-mitigated: challenge
+server: cloudflare
+cf-ray: a64d72d43a252db2-SJC
+<!DOCTYPE html><html lang="en-US"><head><title>Just a moment...</title><meta http-equiv="Content-Type" content="text/html; charset=UTF-8"><meta http-equiv="X-UA-Compatible" content="IE=Edge"><meta name="robots" content="noindex,nofollow"><meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="content-security-policy" content="default-src &#39;none&#39;; script-src &#39;nonce-oAi4vTUgiiNiZphEz2vBQ7&#39; &#39;unsafe-eval&#39; https://challenges.cloudflare.com; script-src-attr &#39;none&#39;; style-src &#39;unsafe-inline&#39;; img-src &#39;self&#39; https://challenges
+=== https://estaticos.smn.gob.ar/vmsr/radar/
+status=403 size=5260 type=text/html; charset=UTF-8
+content-type: text/html; charset=UTF-8
+cf-mitigated: challenge
+server: cloudflare
+cf-ray: a64d72d4896f0b82-SJC
+<!DOCTYPE html><html lang="en-US"><head><title>Just a moment...</title><meta http-equiv="Content-Type" content="text/html; charset=UTF-8"><meta http-equiv="X-UA-Compatible" content="IE=Edge"><meta name="robots" content="noindex,nofollow"><meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="content-security-policy" content="default-src &#39;none&#39;; script-src &#39;nonce-igflkNfZG133sq4S6LpHhD&#39; &#39;unsafe-eval&#39; https://challenges.cloudflare.com; script-src-attr &#39;none&#39;; style-src &#39;unsafe-inline&#39;; img-src &#39;self&#39; https://challenges
+=== https://ws1.smn.gob.ar/v1/images/radar
+status=401 size=131 type=application/json;charset=UTF-8
+content-type: application/json;charset=UTF-8
+server: cloudflare
+cf-ray: a64d72d5db97c52e-SJC
+{"timestamp":"2026-12-04T20:09:24.914+0000","status":401,"error":"Unauthorized","message":"Unauthorized","path":"/v1/images/radar"}
+=== https://ws2.smn.gob.ar/v1/images/radar
+status=000 size=0 type=
+curl falhou
+{"timestamp":"2026-12-04T20:09:24.914+0000","status":401,"error":"Unauthorized","message":"Unauthorized","path":"/v1/images/radar"}
