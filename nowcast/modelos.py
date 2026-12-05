@@ -16,6 +16,7 @@ Arquivos na release
 Entradas do índice (``entries[caminho]``):
   ["p", pacote, início, tamanho, content-type]   arquivo pronto dentro de um pacote
   ["n", pacote, início, tamanho, tamanho_cab]    arquivo global por variável (NWX1)
+  ["w", pacote, início, tamanho, tamanho_cab]    quadro WRF por variável (WRX1)
   ["u", url, tamanho, content-type]              arquivo original servido como está
 """
 from __future__ import annotations
@@ -126,7 +127,7 @@ class PackWriter:
         self.fh.write(data)
         self.size += len(data)
         name = self.files[-1].name
-        self.entries[path] = [kind, name, off, len(data), head_len if kind == "n" else ctype]
+        self.entries[path] = [kind, name, off, len(data), head_len if kind in ("n", "w") else ctype]
 
     def alias(self, path: str, other: str) -> None:
         self.entries[path] = list(self.entries[other])
@@ -243,6 +244,89 @@ def assemble_sdb2(entry: bytes, sel: set[tuple[str, str, str]] | None) -> bytes:
     return b"SDB2" + len(hb).to_bytes(4, "little") + hb + b"".join(grid_blocks) + b"".join(field_blocks)
 
 
+# ----------------------------------------------------------------------------
+# WRF: quadro .npz -> WRX1 (cada variável em um bloco, com o grupo de apelidos)
+# O Worker escolhe as variáveis pedidas (?fields=) com a mesma regra do backend
+# (_select_fields + BIN_BASE_FIELDS + apelidos) e monta o SDB1.
+# ----------------------------------------------------------------------------
+WRX_FORMAT = "wrx1"
+
+
+def wrf_entry(product: str, hour: int) -> tuple[bytes, int]:
+    meta, frames = A._wrf_meta(product)
+    frame = next((f for f in frames if f["_hour"] == hour), None)
+    if frame is None:
+        raise FileNotFoundError(f"F{hour:03d}")
+    fields, (nx, ny) = A._npz_fields(product, frame)
+    order = list(fields)
+    gid: dict[str, int] = {}
+    reps: dict[int, int] = {}
+    groups, blocks, off = [], [], 0
+    for name in order:
+        key = id(fields[name])
+        if key in reps:
+            gid[name] = reps[key]
+            continue
+        decimals = 3 if name in {"lat", "lon"} else A._decimals(np.asarray(fields[name], dtype=np.float64))
+        info, blob = A._bin_field(fields[name], ny, nx, decimals)
+        reps[key] = gid[name] = len(groups)
+        groups.append({**info, "off": off, "len": len(blob), "first": name})
+        blocks.append(blob)
+        off += len(blob)
+    base = {
+        "schema": "sideral-frame-bin-v1", "model": A._source_key(meta, product), "modelName": meta.get("model"),
+        "productId": product, "resolutionKm": meta.get("resolutionKm"), "reflectivitySource": "REFL_10CM_NATIVE",
+        "nativeGrid": True, "gridX": nx, "gridY": ny, "forecastHour": hour, "initTime": meta["_init"],
+        "validTime": frame["_valid"],
+    }
+    head = {"format": WRX_FORMAT, "base": base, "order": order, "gid": gid, "groups": groups,
+            "frameBase": list(A.FRAME_BASE_FIELDS), "binBase": list(A.BIN_BASE_FIELDS),
+            "binDerived": sorted(A.BIN_DERIVED), "aliasSources": {k: list(v) for k, v in A.ALIAS_SOURCES.items()}}
+    hb = json.dumps(head, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    prefix = b"WRX1" + len(hb).to_bytes(4, "little") + hb
+    return prefix + b"".join(blocks), len(prefix)
+
+
+def assemble_sdb1(entry: bytes, wanted: tuple[str, ...] | None) -> bytes:
+    """Referência em Python do que o Worker faz com ?fields= (usada nos testes)."""
+    json_len = int.from_bytes(entry[4:8], "little")
+    head = json.loads(entry[8:8 + json_len])
+    base_at = 8 + json_len
+    order, gid, groups = head["order"], head["gid"], head["groups"]
+    present = set(order)
+    if wanted and not any(n not in present for n in wanted):
+        keep = set(head["frameBase"]) | set(wanted)
+        for alias, sources in head["aliasSources"].items():
+            if alias in keep or any(src in keep for src in sources):
+                keep.add(alias)
+                keep.update(sources)
+        selected = [n for n in order if n in keep]
+    else:
+        selected = list(order)
+    derived = set(head["binDerived"])
+    names = [n for n in selected if n not in derived]
+    for b in head["binBase"]:
+        if b in present and b not in names:
+            names.append(b)
+    seen, unique = set(), []
+    for n in names:
+        if gid[n] in seen:
+            continue
+        seen.add(gid[n]); unique.append(n)
+    header = dict(head["base"])
+    header["fields"] = []
+    header["aliases"] = {n: next((o for o in unique if gid[o] == gid[n]), None) for n in names if n not in unique}
+    blobs = []
+    for n in unique:
+        g = groups[gid[n]]
+        header["fields"].append({"name": n, "decimals": g["decimals"], "delta": g["delta"],
+                                 "nanBytes": g["nanBytes"], "bytes": g["bytes"]})
+        blobs.append(entry[base_at + g["off"]: base_at + g["off"] + g["len"]])
+    # mesma ordem de chaves do backend: ... validTime, fields, aliases
+    hb = json.dumps(header, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return b"SDB1" + len(hb).to_bytes(4, "little") + hb + b"".join(blobs)
+
+
 def _nwp_job(path: str) -> tuple[str, bytes, int]:
     data, head_len = nwp_entry(A.logical_file("global-nwp", path))
     return path, data, head_len
@@ -321,7 +405,7 @@ class Publisher:
 def _files_of(idx: dict, idx_name: str) -> list[str]:
     names = {idx_name}
     for e in idx.get("entries", {}).values():
-        if e[0] in ("p", "n"):
+        if e[0] in ("p", "n", "w"):
             names.add(e[1])
     return sorted(names)
 
@@ -337,7 +421,7 @@ def wrf_product(pub: Publisher, product: str) -> bool:
     if not meta_entry or not any(p.endswith(".npz") for p in index):
         log(f"{product}: sem .npz (fica com o Render)")
         return False
-    source = f"{man.get('publishedAt')}|{meta_entry.get('sha256')}"
+    source = f"{WRX_FORMAT}|{man.get('publishedAt')}|{meta_entry.get('sha256')}"
     prev = pub.pointer["products"].get(product)
     if prev and prev.get("source") == source:
         return False
@@ -352,7 +436,8 @@ def wrf_product(pub: Publisher, product: str) -> bool:
     hodo = set(metadata.get("hodographHours") or [])
     for frame in metadata["frames"]:
         hour = int(frame["forecastHour"])
-        w.add(f"frames/f{hour:03d}.bin", A.wrf_frame_binary(product, hour, None), "application/gzip")
+        data, head_len = wrf_entry(product, hour)
+        w.add(f"frames/f{hour:03d}.wrx", data, "", kind="w", head_len=head_len)
         if hour in hodo:
             try:
                 w.add(f"hodographs/f{hour:03d}.json", _json_public(A.hodograph_frame(product, hour)), "application/json")
