@@ -39,6 +39,7 @@ os.environ.setdefault("SIDERAL_ADAPTER_CACHE_BYTES", str(3 * 1024 ** 3))
 import numpy as np  # noqa: E402
 
 from . import wrf_adapter as A  # noqa: E402
+from . import mm_adapter as MM  # noqa: E402
 from .public_response import sanitize_public_payload  # noqa: E402
 from .publish import LocalStore, ReleaseStore  # noqa: E402
 
@@ -601,6 +602,53 @@ def global_nwp(pub: Publisher, deadline: float) -> bool:
     return changed
 
 
+# ------------------------------ Multimodelos ---------------------------------
+def _mm_hour(args: tuple[str, int]) -> list[tuple[str, bytes]]:
+    run_id, hour = args
+    return [(f"runs/{run_id}/{rid}/forecast/f{hour:03d}.json", MM.region_frame(run_id, rid, hour))
+            for rid, _label, _b in MM.REGIONS]
+
+
+def multimodels(pub: Publisher) -> bool:
+    product = MM.PRODUCT
+    try:
+        man = A.manifest(product)
+        run_id = MM._latest_run()
+    except FileNotFoundError:
+        return False
+    source = f"mm1|{man.get('publishedAt')}|{run_id}"
+    prev = pub.pointer["products"].get(product)
+    if prev and prev.get("source") == source:
+        return False
+    t0 = time.time()
+    version = int(t0)
+    w = PackWriter(pub.work, "mm", version)
+    w.add("catalog.json", _json_public(MM.catalog()), "application/json")
+    hours: list[int] = []
+    for rid, _label, _b in MM.REGIONS:
+        body = MM.region_manifest(run_id, rid)
+        w.add(f"runs/{run_id}/{rid}/manifest.json", _json_public(body), "application/json")
+        if not hours:
+            hours = [int(p["forecastHour"]) for p in json.loads(body)["forecastProducts"]]
+    with cf.ProcessPoolExecutor(WORKERS) as pool:
+        for items in pool.map(_mm_hour, [(run_id, h) for h in hours]):
+            for path, data in items:
+                w.add(path, data, "application/gzip")
+    files = w.close()
+    idx_name = f"idx_mm_{version}.json"
+    idx = {"product": product, "kind": "mm", "version": version, "source": source, "run": run_id, "entries": w.entries}
+    total = sum(f.stat().st_size for f in files)
+    pub.upload(files)
+    pub.put_idx(idx_name, idx)
+    if prev:
+        pub.retire(prev.get("files", []))
+    pub.pointer["products"][product] = {"kind": "mm", "idx": idx_name, "source": source,
+                                        "files": _files_of(idx, idx_name)}
+    pub.commit()
+    log(f"multimodels {run_id}: {len(hours)} horários x {len(MM.REGIONS)} regiões, {total / 1e6:.0f} MB em {time.time() - t0:.0f}s")
+    return True
+
+
 # ----------------------------------------------------------------------------
 def run(store, work: Path, max_seconds: float, only: set[str] | None = None) -> None:
     t0 = time.time()
@@ -623,6 +671,11 @@ def run(store, work: Path, max_seconds: float, only: set[str] | None = None) -> 
                 legacy_product(pub, product)
             except Exception as exc:  # noqa: BLE001
                 log(f"{product}: falhou ({type(exc).__name__}: {exc})")
+    if want(MM.PRODUCT):
+        try:
+            multimodels(pub)
+        except Exception as exc:  # noqa: BLE001
+            log(f"multimodels: falhou ({type(exc).__name__}: {exc})")
     if want("global-nwp"):
         try:
             global_nwp(pub, deadline)

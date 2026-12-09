@@ -6,7 +6,7 @@ name: Modelos WRF e globais (pré-processamento para o site)
 on:
   push:
     branches: [main]
-    paths: [".github/workflows/modelos.yml", "nowcast/modelos.py", "nowcast/wrf_adapter.py"]
+    paths: [".github/workflows/modelos.yml", "nowcast/modelos.py", "nowcast/wrf_adapter.py", "nowcast/mm_adapter.py"]
   schedule:
     - cron: "4,19,34,49 * * * *"
   workflow_dispatch:
