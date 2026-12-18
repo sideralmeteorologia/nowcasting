@@ -3,9 +3,10 @@
 Fontes:
   CPTEC/INPE (direto): imagens por radar e produto; as cores são convertidas no
       valor físico pela legenda oficial e gravadas como PNG em tons de cinza.
-  REDEMET, SIMEPAR e IPMet (via backend Sideral): imagens com as cores originais
-      (sem legenda pública); o histórico é guardado aqui, a cada consulta.
-  Estações (via backend Sideral): JSON compacto.
+  REDEMET (API oficial, com a chave REDEMET_API_KEY), SIMEPAR (direto) e IPMet (pelo site):
+      imagens com as cores originais; o histórico é guardado aqui, a cada consulta.
+      Se a fonte recusar o acesso daqui, usa o site do Sideral, que repassa a mesma.
+  Estações: METAR (REDEMET e NOAA), em JSON compacto.
 
 Cada janela de 10 min de cada fonte/produto vira um pacote "RPK1" com várias
 imagens (economiza chamadas à API do GitHub); o índice fica em radar.json.
@@ -20,6 +21,7 @@ import struct
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from urllib.parse import quote
 
@@ -28,7 +30,8 @@ import requests
 from PIL import Image
 
 CPTEC = "https://nowcasting.cptec.inpe.br/api/v1"
-BACKEND = "https://sideral-backend.onrender.com"
+SITE = "https://sideralmeteorologia.com.br"   # o Worker do site repassa as fontes oficiais
+SIMEPAR_URL = "https://lb01.simepar.br/riak/pgw-radar"
 LEGENDS = json.loads((Path(__file__).with_name("radar_legends.json")).read_text(encoding="utf-8"))
 CPTEC_PRODUCTS = ["cappi3km", "ppicz", "ppivr", "vil", "dvil", "echotop20dbz", "echotop35dbz", "waldvogel", "chuva24h"]
 WINDOW_HOURS = 3.0
@@ -408,14 +411,14 @@ class RadarIngest:
             p["latest"] = max(p["latest"], t)
         return n
 
-    # ---------- REDEMET, SIMEPAR, IPMet (pelo backend Sideral)
+    # ---------- REDEMET, SIMEPAR, IPMet (o site do Sideral é a reserva dos dois primeiros)
     def redemet_cycle(self) -> int:
-        """API pública do site da REDEMET (sem chave), com as últimas imagens de cada radar."""
+        """API oficial da REDEMET (com chave), com as últimas imagens de cada radar."""
         try:
-            j = _get("https://redemet.decea.mil.br/redemet-api/produtos/radar?tipo=maxcappi&frames=8", timeout=60).json()
+            j = self.redemet_api("produtos/radar/maxcappi", anima=8)
         except Exception as exc:
-            log(f"REDEMET site: {exc}; usando o backend")
-            j = _get(f"{BACKEND}/api/redemet/radar?product=maxcappi&anima=8", timeout=60).json()
+            log(f"REDEMET direto: {type(exc).__name__}; usando o site")
+            j = _get(f"{SITE}/api/redemet/radar?product=maxcappi&anima=8", timeout=60).json()
         if not j.get("status"):
             raise RuntimeError(j.get("error") or "REDEMET indisponível")
         frames = (j.get("data") or {}).get("radar") or []
@@ -442,7 +445,7 @@ class RadarIngest:
             try:
                 data = _get(it["path"], timeout=60).content
             except Exception:
-                data = _get(f"{BACKEND}/api/redemet/image?url={quote(it['path'], safe='')}", timeout=60).content
+                data = _get(f"{SITE}/api/redemet/image?url={quote(it['path'], safe='')}", timeout=60).content
             codes = REDEMET_DECODER(load_rgba(data))
             return {"id": rid, "src": "redemet", "kind": "value", "product": "cappi3km", "t": int(t), "name": str(it.get("nome") or rid).replace("Radar - ", ""),
                     "network": "REDEMET", "bounds": [float(it["lon_min"]), float(it["lat_min"]), float(it["lon_max"]), float(it["lat_max"])],
@@ -458,16 +461,21 @@ class RadarIngest:
         return n
 
     def simepar_cycle(self) -> int:
-        j = _get(f"{BACKEND}/api/simepar/meta", timeout=60).json()
-        frames = sorted(((parse_time(f.get("date")), f.get("frame")) for f in j.get("frames") or []), key=lambda x: x[0] or 0)
-        frames = [f for f in frames if f[0]]
+        # product1 é o quadro mais novo; o horário vem do cabeçalho Last-Modified.
+        try:
+            img = _get(f"{SIMEPAR_URL}/product1.jpeg", timeout=40, tries=2)
+            frames = [(parsedate_to_datetime(img.headers["Last-Modified"]).timestamp(), img.content)]
+        except Exception as exc:
+            log(f"SIMEPAR direto: {str(exc)[:120]}; usando o site")
+            j = _get(f"{SITE}/api/simepar/meta", timeout=60).json()
+            frames = sorted((parse_time(f.get("date")), f.get("frame")) for f in j.get("frames") or [] if parse_time(f.get("date")))
         self.simepar_ok = bool(frames)
         if not frames:
             return 0
         t, fr = frames[-1]
         if ("simepar", SIMEPAR_SITE["id"], "cappi3km", int(t)) in self.seen:
             return 0
-        a = load_rgba(_get(f"{BACKEND}/api/simepar/image?frame={fr}", timeout=60).content)
+        a = load_rgba(fr if isinstance(fr, bytes) else _get(f"{SITE}/api/simepar/image?frame={fr}", timeout=60).content)
         r, g, b = (a[..., i].astype(np.int32) for i in range(3))
         mx, mn = np.maximum(np.maximum(r, g), b), np.minimum(np.minimum(r, g), b)
         sp = mx - mn
@@ -483,7 +491,7 @@ class RadarIngest:
         return 1
 
     def ipmet_cycle(self) -> int:
-        m = _get(f"{BACKEND}/api/ipmet/meta", timeout=60).json()
+        m = _get(f"{SITE}/api/ipmet/meta", timeout=60).json()
         self.ipmet_ok = bool(m.get("available"))
         t = parse_time(m.get("scanTime"))
         if not self.ipmet_ok or not t or ("ipmet", "ipmet", "cappi3km", int(t)) in self.seen:
@@ -494,8 +502,8 @@ class RadarIngest:
         my = lambda lat: R * math.log(math.tan(math.pi / 4 + math.radians(lat) / 2))
         w, s, e, n = IPMET_BOUNDS
         q = {"service": "WMS", "version": "1.1.1", "request": "GetMap", "layers": "merged", "styles": "", "format": "image/png",
-             "transparent": "true", "srs": "EPSG:900913", "width": "1600", "height": "1600", "bbox": f"{mx(w)},{my(s)},{mx(e)},{my(n)}"}
-        data = _get(f"{BACKEND}/api/ipmet/wms", params=q, timeout=90).content
+             "transparent": "true", "srs": "EPSG:900913", "width": "1024", "height": "1024", "bbox": f"{mx(w)},{my(s)},{mx(e)},{my(n)}"}
+        data = _get(f"{SITE}/api/ipmet/wms", params=q, timeout=90).content
         img = Image.open(io.BytesIO(data))
         self.add("ipmet", "cappi3km", {"id": "ipmet", "src": "ipmet", "kind": "rgba", "product": "cappi3km", "t": int(t),
                                        "name": "IPMet (Bauru + Pres. Prudente)", "network": "IPMET", "bounds": IPMET_BOUNDS,
@@ -504,8 +512,8 @@ class RadarIngest:
 
     # ---------- estações
     # Aeródromos (METAR) da América Latina, como em estacoes-sideral.html, pela API
-    # pública da NOAA (aviationweather.gov, já decodificada), e pluviômetros
-    # CEMADEN/ANA do backend Sideral para a chuva acumulada.
+    # pública da NOAA (aviationweather.gov, já decodificada). Os pluviômetros do
+    # CEMADEN, INMET e DCRS vinham do antigo backend no Render, desativado em 18/12/2026.
     METAR_BOXES = [(-60, -120, -25, -30), (-25, -120, 5, -30), (5, -120, 33, -30)]
 
     def metar_rows(self) -> list[dict]:
@@ -631,18 +639,6 @@ class RadarIngest:
         noaa = [r for r in self.metar_rows() if r["code"] not in have]
         rows += noaa
         src["METAR (NOAA)"] = {"count": len(noaa), "ok": bool(noaa)}
-        try:
-            j = _get(f"{BACKEND}/api/estacoes/sideral", timeout=120).json()
-            pluv = [s for s in j.get("stations") or [] if s.get("network") in ("CEMADEN", "INMET", "DCRS")
-                    and s.get("lat") is not None and (s.get("rain24h") is not None or s.get("rain1h") is not None or s.get("temperature") is not None)]
-            for s in pluv:
-                s["kind"] = "auto" if s.get("temperature") is not None else "pluvio"
-            rows += pluv
-            for k, v in (j.get("sources") or {}).items():
-                if k not in ("METAR", "REDEMET"):
-                    src[k] = {"count": v.get("count"), "ok": not v.get("error")}
-        except Exception as exc:
-            log(f"estações do backend: {exc}")
         keys = ["id", "network", "code", "name", "uf", "lat", "lon", "observedAt", "temperature", "humidity", "pressure", "dewpoint",
                 "windSpeed", "windGust", "windDirection", "rain1h", "rain24h", "riverLevel", "visibility", "weather", "clouds", "flightCategory", "kind"]
         payload = {"updated": iso(time.time()), "fields": keys, "rows": [[r.get(k) for k in keys] for r in rows], "sources": src}
