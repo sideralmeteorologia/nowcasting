@@ -223,7 +223,37 @@ def unpack(data: bytes) -> list[dict]:
     return meta
 
 
-# ------------------------------------------------------------------ estado
+class IpmetDecoder:
+    """Escala oficial do IPMet (ipmet_html/radar/escala.gif): 32 cores, da garoa à chuva extrema.
+    Os rótulos são em mm/h; viram dBZ pela relação usual Z = 200 R^1,6 (reta ajustada à escala)."""
+    COLORS = ["00ffff", "00efef", "00d2d5", "00babe", "00979a", "00837e", "008044", "008938", "00a235", "00b729", "00ca11", "00da0d",
+              "00f507", "00ff00", "48ff46", "ffff3b", "ffff00", "fff000", "ffdc00", "ffc600", "ffb200", "fea500", "ff8a00", "ff7200",
+              "ff4900", "ff1f00", "e50000", "c10000", "b6006a", "d300aa", "ff00ff", "ff2bff"]
+    LABELS = [(0.5, 0.55), (1, 3.75), (1.5, 7.3), (3, 10.5), (6, 13.6), (12, 17.1), (25, 20.3), (50, 23.7), (100, 27.0), (200, 30.3)]  # mm/h, posição na escala
+    lo, hi = 0.0, 75.0
+
+    def __init__(self):
+        mm, pos = np.array(self.LABELS, float).T
+        a, b = np.polyfit(pos, 10 * np.log10(200 * mm ** 1.6), 1)
+        self.vals = a * np.arange(len(self.COLORS)) + b
+        self.rgb = np.array([[int(c[i:i + 2], 16) for i in (0, 2, 4)] for c in self.COLORS], float)
+
+    def __call__(self, rgba: np.ndarray) -> np.ndarray:
+        out = np.zeros(rgba.shape[:2], dtype=np.uint8)
+        op = rgba[..., 3] > 127
+        if op.any():
+            uniq, inv = np.unique(rgba[op][:, :3], axis=0, return_inverse=True)
+            d = ((uniq[:, None, :].astype(float) - self.rgb[None]) ** 2).sum(2)
+            j = d.argmin(1)
+            codes = 1 + np.round((self.vals[j] - self.lo) / (self.hi - self.lo) * 254)
+            codes[d.min(1) > 400] = 0   # cor fora da escala
+            out[op] = codes.astype(np.uint8)[inv.reshape(-1)]
+        return out
+
+
+IPMET_DECODER = IpmetDecoder()
+
+
 class RadarIngest:
     def __init__(self, store):
         self.store = store
@@ -247,6 +277,9 @@ class RadarIngest:
             except ValueError:
                 self.index = {}
         self.index.setdefault("packs", {})
+        # imagens antigas do IPMet (composição em 1024 px, cores originais): dão lugar às de cada radar
+        for name in [n for n, i in self.index["packs"].items() if i["src"] == "ipmet" and any(x[0] == "ipmet" for x in i["items"])]:
+            self.trash.append((time.time(), self.index["packs"].pop(name).get("file") or name))
         # recarrega o conteúdo dos pacotes ainda abertos (últimos 30 min) para não perder imagens
         cut = slot_key(time.time() - 1800)
         for name, info in self.index["packs"].items():
@@ -491,24 +524,50 @@ class RadarIngest:
         return 1
 
     def ipmet_cycle(self) -> int:
+        """Composição Bauru + Presidente Prudente em resolução cheia, separada por radar e em dBZ.
+
+        As células publicadas têm ~0,00823° (1381 na largura). Em um recorte de 1024 px mais de um
+        quarto delas se perdia; 2 x 2 recortes de 1024 px guardam todas."""
         m = _get(f"{SITE}/api/ipmet/meta", timeout=60).json()
         self.ipmet_ok = bool(m.get("available"))
         t = parse_time(m.get("scanTime"))
-        if not self.ipmet_ok or not t or ("ipmet", "ipmet", "cappi3km", int(t)) in self.seen:
+        if not self.ipmet_ok or not t or ("ipmet", IPMET_SITES[0]["id"], "cappi3km", int(t)) in self.seen:
             return 0
         import math
-        R = 6378137.0
+        R, N = 6378137.0, 1024
         mx = lambda lon: math.radians(lon) * R
         my = lambda lat: R * math.log(math.tan(math.pi / 4 + math.radians(lat) / 2))
-        w, s, e, n = IPMET_BOUNDS
-        q = {"service": "WMS", "version": "1.1.1", "request": "GetMap", "layers": "merged", "styles": "", "format": "image/png",
-             "transparent": "true", "srs": "EPSG:900913", "width": "1024", "height": "1024", "bbox": f"{mx(w)},{my(s)},{mx(e)},{my(n)}"}
-        data = _get(f"{SITE}/api/ipmet/wms", params=q, timeout=90).content
-        img = Image.open(io.BytesIO(data))
-        self.add("ipmet", "cappi3km", {"id": "ipmet", "src": "ipmet", "kind": "rgba", "product": "cappi3km", "t": int(t),
-                                       "name": "IPMet (Bauru + Pres. Prudente)", "network": "IPMET", "bounds": IPMET_BOUNDS,
-                                       "site": [-50.2, -22.27], "polar": False, "w": img.width, "h": img.height, "png": data})
-        return 1
+        ilon = lambda x: math.degrees(x / R)
+        ilat = lambda y: math.degrees(2 * math.atan(math.exp(y / R)) - math.pi / 2)
+        w, s, e, n = mx(IPMET_BOUNDS[0]), my(IPMET_BOUNDS[1]), mx(IPMET_BOUNDS[2]), my(IPMET_BOUNDS[3])
+        dx, dy = (e - w) / 2, (n - s) / 2
+
+        def tile(ij):
+            i, j = ij
+            q = {"service": "WMS", "version": "1.1.1", "request": "GetMap", "layers": "merged", "styles": "", "format": "image/png",
+                 "transparent": "true", "srs": "EPSG:900913", "width": str(N), "height": str(N),
+                 "bbox": f"{w + i * dx},{n - (j + 1) * dy},{w + (i + 1) * dx},{n - j * dy}"}
+            return load_rgba(_get(f"{SITE}/api/ipmet/wms", params=q, timeout=90).content)
+
+        with ThreadPoolExecutor(4) as pool:
+            a = list(pool.map(tile, [(0, 0), (1, 0), (0, 1), (1, 1)]))
+        codes = IPMET_DECODER(np.vstack([np.hstack(a[:2]), np.hstack(a[2:])]))
+        H, W = codes.shape
+        X = w + (np.arange(W) + 0.5) * (e - w) / W
+        Y = n - (np.arange(H) + 0.5) * (n - s) / H
+        # cada célula fica com o radar mais próximo (3 km de sobra na emenda), para a malha polar ter centro
+        km = [np.hypot(X[None] - mx(r["lon"]), Y[:, None] - my(r["lat"])) * math.cos(math.radians(r["lat"])) / 1000 for r in IPMET_SITES]
+        for k, site in enumerate(IPMET_SITES):
+            mask = km[k] <= km[1 - k] + 3
+            rows, cols = np.flatnonzero(mask.any(1)), np.flatnonzero(mask.any(0))
+            r0, r1, c0, c1 = rows[0], rows[-1] + 1, cols[0], cols[-1] + 1
+            part = np.where(mask, codes, 0)[r0:r1, c0:c1]
+            self.add("ipmet", "cappi3km", {
+                "id": site["id"], "src": "ipmet", "kind": "value", "product": "cappi3km", "t": int(t), "name": site["name"], "network": "IPMET",
+                "bounds": [ilon(w + c0 * (e - w) / W), ilat(n - r1 * (n - s) / H), ilon(w + c1 * (e - w) / W), ilat(n - r0 * (n - s) / H)],
+                "site": [site["lon"], site["lat"]], "lo": IPMET_DECODER.lo, "hi": IPMET_DECODER.hi,
+                "w": int(part.shape[1]), "h": int(part.shape[0]), "png": png_gray(part)})
+        return len(IPMET_SITES)
 
     # ---------- estações
     # Aeródromos (METAR) da América Latina, como em estacoes-sideral.html, pela API
