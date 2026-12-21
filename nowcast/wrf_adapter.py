@@ -51,6 +51,8 @@ WRF_NPZ_PRODUCTS = {
     "cim-wrf-8km-wrf-icon", "cim-wrf-8km-wrf-ecmwf", "cim-wrf-8km-wrf-gfs",
     "metbr-wrf-4km-icon", "metbr-wrf-4km-wrf2-icon",
     "sudeste-wrf-4km-icon", "sudeste-wrf-4km-wrf2-icon",
+    # Sudeste 4 km também roda nos ciclos 06Z, 12Z e 18Z (runners próprios).
+    "sudeste-wrf-4km-06z-icon", "sudeste-wrf-4km-12z-icon", "sudeste-wrf-4km-18z-icon",
     "sudeste-wrf-5km-icon", "sudeste-wrf-5km-wrf2-icon",
     "tarc-wrf-3km-icon", "tarc-wrf-3km-wrf2-icon",
 }

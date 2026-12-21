@@ -684,6 +684,30 @@ class RadarIngest:
                     out.append(r)
         return out
 
+    # Estações automáticas do INMET (dados públicos e gratuitos). O dia inteiro de
+    # todas as estações vem numa chamada; hoje e ontem (UTC) dão a chuva de 24 h.
+    INMET_API = "https://apitempo.inmet.gov.br/estacao/dados"
+
+    def inmet_day(self, day: str) -> list[dict]:
+        cache = getattr(self, "inmet_cache", {})
+        hit = cache.get(day)
+        today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        if hit and (day != today and time.time() - hit[0] < 6 * 3600):
+            return hit[1]
+        r = _get(f"{self.INMET_API}/{day}", timeout=90, tries=2)
+        rows = r.json()
+        if not isinstance(rows, list):
+            raise RuntimeError(f"INMET {day}: resposta inesperada")
+        cache[day] = (time.time(), rows)
+        for k in [k for k in cache if k < (datetime.now(timezone.utc) - timedelta(days=2)).strftime("%Y-%m-%d")]:
+            cache.pop(k, None)
+        self.inmet_cache = cache
+        return rows
+
+    def inmet_rows(self) -> list[dict]:
+        return inmet_stations(self.inmet_day((datetime.now(timezone.utc) - timedelta(days=1)).strftime("%Y-%m-%d"))
+                              + self.inmet_day(datetime.now(timezone.utc).strftime("%Y-%m-%d")))
+
     def stations_cycle(self) -> int:
         if time.time() - self.last_stations < 600:
             return 0
@@ -694,8 +718,16 @@ class RadarIngest:
         except Exception as exc:
             log(f"REDEMET aeródromos: {exc}")
             src["REDEMET"] = {"count": 0, "ok": False}
+        try:
+            inmet = self.inmet_rows()
+            src["INMET"] = {"count": len(inmet), "ok": bool(inmet)}
+        except Exception as exc:
+            log(f"INMET estações: {exc}")
+            inmet = []
+            src["INMET"] = {"count": 0, "ok": False}
         have = {r["code"] for r in rows}
         noaa = [r for r in self.metar_rows() if r["code"] not in have]
+        rows += inmet
         rows += noaa
         src["METAR (NOAA)"] = {"count": len(noaa), "ok": bool(noaa)}
         keys = ["id", "network", "code", "name", "uf", "lat", "lon", "observedAt", "temperature", "humidity", "pressure", "dewpoint",
@@ -732,3 +764,60 @@ def _safe(fn, x):
     except Exception as exc:
         log(f"falha: {str(exc)[:160]}")
         return None
+
+
+def _num(v):
+    try:
+        x = float(str(v).replace(",", "."))
+    except (TypeError, ValueError):
+        return None
+    return x if np.isfinite(x) else None
+
+
+def inmet_stations(raw: list[dict], now: datetime | None = None) -> list[dict]:
+    """Última observação de cada estação automática do INMET, com chuva de 1 h e 24 h.
+
+    ``raw`` são as linhas horárias de /estacao/dados/AAAA-MM-DD (hora em UTC, "HHMM").
+    """
+    now = now or datetime.now(timezone.utc)
+    per: dict[str, list[tuple[datetime, dict]]] = {}
+    for r in raw or []:
+        if not isinstance(r, dict):
+            continue
+        g = {str(k).upper(): v for k, v in r.items()}
+        code = str(g.get("CD_ESTACAO") or "").strip().upper()
+        day, hour = str(g.get("DT_MEDICAO") or ""), str(g.get("HR_MEDICAO") or "").zfill(4)
+        try:
+            t = datetime.strptime(f"{day[:10]} {hour[:4]}", "%Y-%m-%d %H%M").replace(tzinfo=timezone.utc)
+        except ValueError:
+            continue
+        if not code or t > now + timedelta(minutes=30):
+            continue
+        per.setdefault(code, []).append((t, g))
+    out = []
+    for code, obs in per.items():
+        obs.sort(key=lambda x: x[0])
+        # mais recente com temperatura (as horas futuras do dia vêm vazias)
+        latest = next(((t, g) for t, g in reversed(obs) if _num(g.get("TEM_INS")) is not None), None)
+        if not latest:
+            continue
+        t, g = latest
+        lat, lon = _num(g.get("VL_LATITUDE")), _num(g.get("VL_LONGITUDE"))
+        if lat is None or lon is None or not (-60 < lat < 15 and -90 < lon < -25):
+            continue
+        rain = [(_t, _num(_g.get("CHUVA"))) for _t, _g in obs if t - timedelta(hours=24) < _t <= t]
+        rain24 = [v for _, v in rain if v is not None]
+        ms = lambda v: round(v * 3.6, 1) if v is not None else None
+        temp, dew = _num(g.get("TEM_INS")), _num(g.get("PTO_INS"))
+        out.append({
+            "id": f"INMET:{code}", "network": "INMET", "code": code,
+            "name": str(g.get("DC_NOME") or code).strip().title(), "uf": g.get("UF"),
+            "lat": lat, "lon": lon, "observedAt": t.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "temperature": temp, "humidity": _num(g.get("UMD_INS")), "pressure": _num(g.get("PRE_INS")),
+            "dewpoint": dew, "windSpeed": ms(_num(g.get("VEN_VEL"))), "windGust": ms(_num(g.get("VEN_RAJ"))),
+            "windDirection": _num(g.get("VEN_DIR")), "rain1h": _num(g.get("CHUVA")),
+            "rain24h": round(sum(rain24), 1) if len(rain24) >= 12 else None,
+            "riverLevel": None, "visibility": None, "weather": None, "kind": "auto",
+        })
+    return out
+
