@@ -23,7 +23,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from pathlib import Path
-from urllib.parse import quote
+from urllib.parse import quote, urljoin
 
 import numpy as np
 import requests
@@ -265,8 +265,9 @@ class RadarIngest:
         self.catalog_at = 0.0
         self.seen: set[tuple] = set()
         self.last_upload = 0.0
-        self.last_stations = 0.0
         self.trash: list[tuple[float, str]] = []
+        self.last_stations = 0.0
+        self._dcrs_q = None
 
     # ---------- índice
     def load(self) -> None:
@@ -855,13 +856,22 @@ class RadarIngest:
     # ---------- Defesa Civil do RS: rede hidrometeorológica estadual (dados abertos)
     DCRS_URL = "https://redehidrometeorologica.defesacivil.rs.gov.br/graphql"
 
+    def dcrs_query(self) -> str:
+        """A API só aceita o texto exato da consulta Tags_data que o próprio site usa: lido do bundle público, cache 24 h."""
+        if self._dcrs_q and time.time() - self._dcrs_q[0] < 86400:
+            return self._dcrs_q[1]
+        base = self.DCRS_URL.rsplit("/", 1)[0] + "/"
+        page = _s.get(base, timeout=30); page.raise_for_status()
+        for src in re.findall(r'<script[^>]+src=["\']([^"\']+)', page.text):
+            js = _s.get(urljoin(base, src), timeout=60).text
+            m = re.search(r"`\s*(query\s+Tags_data[^`]*)`", js)
+            if m:
+                self._dcrs_q = (time.time(), m.group(1))
+                return m.group(1)
+        raise RuntimeError("consulta Tags_data não encontrada no site")
+
     def dcrs_rows(self) -> list[dict]:
-        q = ('query SideralStations { tags_data(clients:["casa-militar-defesa-civil-rs"]) '
-             '{ qualle_meteorologia { codigo name { prefix general local } timestamp position { bacia latitude longitude regiao altitude } '
-             'data { rio { rio_nome { value } rio_nivel { value } } chuva { acumulado { h001 { value } h024 { value } } } temperatura { atual { value } } '
-             'umidade { atual { value } } pressaoatmos { atual { value } } radiacaosolar { atual { value } } '
-             'vento { velocidade_media { value } velocidade_maxima { value } direcao { value } } } } } }')
-        r = _s.post(self.DCRS_URL, json={"query": q}, headers={"Accept": "application/json"}, timeout=60)
+        r = _s.post(self.DCRS_URL, json={"query": self.dcrs_query()}, headers={"Accept": "application/json"}, timeout=60)
         if r.status_code != 200:
             raise RuntimeError(f"HTTP {r.status_code}: {r.text[:200]}")
         p = r.json()
@@ -884,9 +894,13 @@ class RadarIngest:
             la, lo, code = _num(pos.get("latitude")), _num(pos.get("longitude")), str(x.get("codigo") or "").strip()
             if la is None or lo is None or not code:
                 continue
-            ts = x.get("timestamp")
+            if str(x.get("show")).lower() == "false":
+                continue
+            ts = str(x.get("timestamp") or "")
             try:
-                obs = datetime.fromisoformat(str(ts).replace("Z", "+00:00")).astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                t = datetime.fromisoformat(ts.replace("Z", "+00:00"))
+                t = t if t.tzinfo else t.replace(tzinfo=timezone(timedelta(hours=-3)))  # horário de Brasília sem fuso
+                obs = t.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
             except ValueError:
                 obs = None
             out.append({"id": f"DCRS:{code}", "network": "DEFESA CIVIL RS", "code": code,
@@ -896,8 +910,15 @@ class RadarIngest:
                         "pressure": val(data, "pressaoatmos", "atual"), "windSpeed": val(data, "vento", "velocidade_media"),
                         "windGust": val(data, "vento", "velocidade_maxima"), "windDirection": val(data, "vento", "direcao"),
                         "rain1h": val(data, "chuva", "acumulado", "h001"), "rain24h": val(data, "chuva", "acumulado", "h024"),
-                        "kind": "auto"})
+                        "riverLevel": val(data, "rio", "rio_nivel"), "kind": "auto"})
         return out
+
+    INUMET_URL = "https://www.inumet.gub.uy/reportes/estadoActual/datos_inumet_ui_publica.mch"
+
+    def inumet_rows(self) -> list[dict]:
+        """Estações do INUMET (Uruguai) e algumas do SMN argentino: um único JSON público com as últimas 72 h."""
+        d = _s.get(self.INUMET_URL, timeout=60).json()
+        return inumet_parse(d, time.time())
 
     def stations_cycle(self) -> int:
         if time.time() - self.last_stations < 600:
@@ -919,10 +940,10 @@ class RadarIngest:
         have = {r["code"] for r in rows}
         noaa = [r for r in self.metar_rows() if r["code"] not in have]
         rows += inmet
-        for name, fn in (("SYNOP", self.synop_rows), ("CEMADEN", self.cemaden_rows), ("DEFESA CIVIL RS", self.dcrs_rows)):
+        for name, fn in (("DEFESA CIVIL RS", self.dcrs_rows), ("INUMET", self.inumet_rows), ("SYNOP", self.synop_rows), ("CEMADEN", self.cemaden_rows)):
             try:
                 extra = fn()
-                if name == "SYNOP":
+                if name in ("SYNOP", "INUMET"):
                     extra = _far_from(extra, rows + noaa, km=3.0)  # aeroporto que já veio por METAR
                 rows += extra
                 src[name] = {"count": len(extra), "ok": bool(extra)}
@@ -1020,6 +1041,50 @@ def inmet_stations(raw: list[dict], now: datetime | None = None) -> list[dict]:
             "rain24h": round(sum(rain24), 1) if len(rain24) >= 12 else None,
             "riverLevel": None, "visibility": None, "weather": None, "kind": "auto",
         })
+    return out
+
+
+def inumet_parse(d: dict, now: float) -> list[dict]:
+    """observaciones[v].datos[estação][k] com data fechas[iFechas[k]]; pega o último valor de cada variável (até 3 h)."""
+    ests, vars_, fechas, obs = d.get("estaciones") or [], d.get("variables") or [], d.get("fechas") or [], d.get("observaciones") or []
+    times = []
+    for f in fechas:
+        try:
+            times.append(datetime.fromisoformat(str(f)).timestamp())
+        except ValueError:
+            times.append(None)
+    latest: dict[int, dict] = {}
+    for v, o in zip(vars_, obs):
+        key = str(v.get("idStr") or "")
+        idx = o.get("iFechas") or []
+        for si, serie in enumerate(o.get("datos") or []):
+            for k in range(min(len(idx), len(serie or [])) - 1, -1, -1):
+                val = _num(serie[k])
+                t = times[idx[k]] if 0 <= idx[k] < len(times) else None
+                if val is not None and t and now - t < 3 * 3600:
+                    cur = latest.setdefault(si, {})
+                    cur[key] = val
+                    cur["_t"] = max(cur.get("_t", 0), t)
+                    break
+    kt = lambda x: round(x * 1.852, 1) if x is not None else None
+    out = []
+    for si, v in latest.items():
+        if si >= len(ests):
+            continue
+        e = ests[si]
+        la, lo = _num(e.get("latitud")), _num(e.get("longitud"))
+        if la is None or lo is None or ("TempAire" not in v and "HumRelativa" not in v and "IntViento" not in v):
+            continue
+        code = str(e.get("codigoOMM") or e.get("idOACI") or e.get("idStr") or e.get("id"))
+        pres = v.get("PresAtmMar", v.get("PresAtmEst"))
+        out.append({"id": f"INUMET:{e.get('id')}", "network": "INUMET", "code": code,
+                    "name": str(e.get("displayNamePublic") or e.get("nombre") or code).strip(),
+                    "uf": "UY" if str(e.get("gerencia") or "").upper() != "SMN" else "AR", "lat": la, "lon": lo,
+                    "observedAt": datetime.fromtimestamp(v["_t"], timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    "temperature": v.get("TempAire"), "humidity": v.get("HumRelativa"), "dewpoint": v.get("TempPtoRocio"),
+                    "pressure": pres, "windSpeed": kt(v.get("IntViento")), "windGust": kt(v.get("IntRafaga")),
+                    "windDirection": v.get("DirViento"), "visibility": (v["Visibilidad"] * 1000 if v.get("Visibilidad") is not None else None),
+                    "rain1h": v.get("PrecipHoraria", v.get("Precipitacion")), "kind": "auto" if e.get("tipoAutomatica") else "synop"})
     return out
 
 
