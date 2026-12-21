@@ -15,12 +15,13 @@ jobs:
           d = datetime.datetime.now(datetime.timezone.utc)
           UA = "sideral-nowcasting/1.0 (+https://github.com/sideralmeteorologia/nowcasting)"
           import re
-          t = urllib.request.urlopen(urllib.request.Request("https://mapainterativo.cemaden.gov.br/js/script.js", headers={"User-Agent": UA}), timeout=60).read().decode("utf8", "replace")
-          for m in re.finditer(r"ws_path\s*\+", t):
-              print("USE", repr(t[max(0, m.start() - 160):m.start() + 120]))
-          ids = sorted(set(re.findall(r"ws_path\s*\+\s*['\"]?(\d+)", t)), key=int)
-          print("IDS", ids)
-          urls = [f"https://mapservices.cemaden.gov.br/MapaInterativoWS/resources/layer/id/{i}" for i in ids[:10]]
+          page = urllib.request.urlopen(urllib.request.Request("https://mapainterativo.cemaden.gov.br/", headers={"User-Agent": UA}), timeout=60).read().decode("utf8", "replace")
+          for m in re.finditer(r"(?i)pluvi|hidrol|agromet|geotec", page):
+              print("PG", repr(page[max(0, m.start() - 200):m.start() + 120]))
+              break
+          calls = sorted(set(re.findall(r"\w+\(\s*['\"]?(\d{1,4})['\"]?\s*[,)]", page)), key=int)
+          print("CALLS", calls[:60])
+          urls = [f"https://mapservices.cemaden.gov.br/MapaInterativoWS/resources/layer/id/{i}" for i in range(1, 16)]
           for u in urls:
               print("=" * 70, "\n", u)
               req = urllib.request.Request(u, headers={"User-Agent": UA, "Accept-Encoding": "gzip"})
@@ -31,5 +32,5 @@ jobs:
               except Exception as e:
                   print("ERRO:", type(e).__name__, e); continue
               if hd.get("Content-Encoding", "").lower() == "gzip": body = gzip.decompress(body)
-              print("status", st, hd.get("Content-Type"), len(body)); print(repr(body[:500]))
+              print("status", st, hd.get("Content-Type"), len(body)); print(repr(body[:350]))
           PY
