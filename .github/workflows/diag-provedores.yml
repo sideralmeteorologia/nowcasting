@@ -9,5 +9,5 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
-      - run: pip install -q requests
+      - run: pip install -q requests numpy pillow
       - run: python -u tools/diag_provedores4.py ${{ inputs.which }}
