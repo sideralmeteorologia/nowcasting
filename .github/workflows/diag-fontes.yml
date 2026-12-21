@@ -1,0 +1,37 @@
+name: Diagnóstico de fontes de estações (temporário)
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  diag:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - name: Testar fontes
+        run: |
+          python3 - <<'PY'
+          import urllib.request, datetime, gzip
+          d = datetime.datetime.now(datetime.timezone.utc)
+          UA = "sideral-nowcasting/1.0 (+https://github.com/sideralmeteorologia/nowcasting)"
+          urls = [
+            "https://sjc.salvar.cemaden.gov.br/resources/graficos/interativo/getJson2.php?uf=SP",
+            "http://sjc.salvar.cemaden.gov.br/resources/graficos/interativo/getJson2.php?uf=SP",
+            "https://mapainterativo.cemaden.gov.br/",
+            "https://resources.cemaden.gov.br/graficos/interativo/getJson2.php?uf=SP",
+            "https://tgftp.nws.noaa.gov/SL.us008001/DF.an/DC.sflnd/DS.synop/",
+            f"https://tgftp.nws.noaa.gov/SL.us008001/DF.an/DC.sflnd/DS.synop/sn.{(d.hour or 24)-1:04d}.txt",
+            "https://apitempo.inmet.gov.br/estacoes/M",
+          ]
+          for u in urls:
+              print("=" * 70, "\n", u)
+              req = urllib.request.Request(u, headers={"User-Agent": UA, "Accept-Encoding": "gzip"})
+              try:
+                  r = urllib.request.urlopen(req, timeout=60); body = r.read(); st = r.status; hd = dict(r.headers)
+              except urllib.error.HTTPError as e:
+                  body = e.read(); st = e.code; hd = dict(e.headers)
+              except Exception as e:
+                  print("ERRO:", type(e).__name__, e); continue
+              if hd.get("Content-Encoding", "").lower() == "gzip": body = gzip.decompress(body)
+              print("status", st, hd.get("Content-Type"), len(body)); print(repr(body[:900]))
+          PY
