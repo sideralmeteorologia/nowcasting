@@ -14,6 +14,7 @@ imagens (economiza chamadas à API do GitHub); o índice fica em radar.json.
 from __future__ import annotations
 
 import gzip
+import html
 import io
 import re
 import json
@@ -1075,11 +1076,11 @@ _DIRS = {d: i * 22.5 for i, d in enumerate("N NNE NE ENE E ESE SE SSE S SSW SW W
 
 def cge_parse(page: str) -> dict:
     """Página de um posto do CGE: valores 'Atual' de temperatura e umidade, vento e rajada (km/h)."""
-    t = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", page))
+    t = re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]+>", " ", page)))
     def f(rx):
         m = re.search(rx, t)
         return _num(m.group(1).replace(",", ".")) if m else None
-    out = {"temperature": f(r"Atual:\s*(-?[\d.,]+)\s*°C"), "humidity": f(r"Atual:\s*([\d.,]+)\s*%"),
+    out = {"temperature": f(r"Atual:\s*(-?[\d.,]+)\s*[^\s\d%]{0,3}\s*C\b"), "humidity": f(r"Atual:\s*([\d.,]+)\s*%"),
            "windSpeed": f(r"Velocidade:\s*([\d.,]+)\s*km/h"), "windGust": f(r"Rajada:\s*([\d.,]+)\s*km/h")}
     m = re.search(r"Dire\S*o:\s*([NSEWO]{1,3})\b", t)
     if m:
