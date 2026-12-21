@@ -1,0 +1,13 @@
+name: diag-provedores
+on:
+  workflow_dispatch:
+    inputs:
+      which: {description: 'provedores', default: 'all'}
+jobs:
+  diag:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - run: pip install -q requests
+      - run: python -u tools/diag_provedores.py ${{ inputs.which }}
