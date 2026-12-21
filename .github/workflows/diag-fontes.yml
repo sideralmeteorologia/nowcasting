@@ -15,14 +15,24 @@ jobs:
           d = datetime.datetime.now(datetime.timezone.utc)
           UA = "sideral-nowcasting/1.0 (+https://github.com/sideralmeteorologia/nowcasting)"
           urls = [
-            "https://sjc.salvar.cemaden.gov.br/resources/graficos/interativo/getJson2.php?uf=SP",
-            "http://sjc.salvar.cemaden.gov.br/resources/graficos/interativo/getJson2.php?uf=SP",
-            "https://mapainterativo.cemaden.gov.br/",
-            "https://resources.cemaden.gov.br/graficos/interativo/getJson2.php?uf=SP",
-            "https://tgftp.nws.noaa.gov/SL.us008001/DF.an/DC.sflnd/DS.synop/",
-            f"https://tgftp.nws.noaa.gov/SL.us008001/DF.an/DC.sflnd/DS.synop/sn.{(d.hour or 24)-1:04d}.txt",
-            "https://apitempo.inmet.gov.br/estacoes/M",
+            "https://resources.cemaden.gov.br/graficos/interativo/getJson.php?uf=SP",
+            "https://resources.cemaden.gov.br/graficos/interativo/getJson3.php?uf=SP",
+            "https://mapainterativo.cemaden.gov.br/js/mapa.js",
+            "https://mapainterativo.cemaden.gov.br/resources/js/mapa.js",
           ]
+          import re
+          page = urllib.request.urlopen(urllib.request.Request("https://mapainterativo.cemaden.gov.br/", headers={"User-Agent": UA}), timeout=60).read().decode("utf8", "replace")
+          scripts = re.findall(r'src="([^"]+\.js[^"]*)"', page)
+          print("SCRIPTS", scripts)
+          for sc in scripts:
+              if "jQuery" in sc or "bootstrap" in sc or "openlayers" in sc.lower() or "google" in sc: continue
+              u = sc if sc.startswith("http") else "https://mapainterativo.cemaden.gov.br/" + sc.lstrip("/")
+              try:
+                  t = urllib.request.urlopen(urllib.request.Request(u, headers={"User-Agent": UA}), timeout=60).read().decode("utf8", "replace")
+                  hits = sorted(set(re.findall(r'["\']([^"\'\s]*(?:php|json|rest|MOTOR|resources)[^"\'\s]*)["\']', t)))
+                  print("JS", u, hits[:40])
+              except Exception as e:
+                  print("JS", u, e)
           for u in urls:
               print("=" * 70, "\n", u)
               req = urllib.request.Request(u, headers={"User-Agent": UA, "Accept-Encoding": "gzip"})
@@ -33,5 +43,5 @@ jobs:
               except Exception as e:
                   print("ERRO:", type(e).__name__, e); continue
               if hd.get("Content-Encoding", "").lower() == "gzip": body = gzip.decompress(body)
-              print("status", st, hd.get("Content-Type"), len(body)); print(repr(body[:900]))
+              print("status", st, hd.get("Content-Type"), len(body)); print(repr(body[:700]))
           PY
