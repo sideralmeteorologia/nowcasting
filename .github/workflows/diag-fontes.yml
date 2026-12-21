@@ -16,11 +16,11 @@ jobs:
           UA = "sideral-nowcasting/1.0 (+https://github.com/sideralmeteorologia/nowcasting)"
           import re
           t = urllib.request.urlopen(urllib.request.Request("https://mapainterativo.cemaden.gov.br/js/script.js", headers={"User-Agent": UA}), timeout=60).read().decode("utf8", "replace")
-          for m in re.finditer(r"layer/id/", t):
-              print("CTX", repr(t[max(0, m.start() - 500):m.start() + 200]))
-          ids = sorted(set(re.findall(r"layer/id/['\"]?\s*\+?\s*['\"]?(\d+)", t)) | set(re.findall(r"(?:idLayer|idlayer|layerId|id)\s*[=:]\s*['\"]?(\d{1,4})\b", t)))[:30]
+          for m in re.finditer(r"ws_path\s*\+", t):
+              print("USE", repr(t[max(0, m.start() - 160):m.start() + 120]))
+          ids = sorted(set(re.findall(r"ws_path\s*\+\s*['\"]?(\d+)", t)), key=int)
           print("IDS", ids)
-          urls = [f"https://mapservices.cemaden.gov.br/MapaInterativoWS/resources/layer/id/{i}" for i in ids[:12]]
+          urls = [f"https://mapservices.cemaden.gov.br/MapaInterativoWS/resources/layer/id/{i}" for i in ids[:10]]
           for u in urls:
               print("=" * 70, "\n", u)
               req = urllib.request.Request(u, headers={"User-Agent": UA, "Accept-Encoding": "gzip"})
