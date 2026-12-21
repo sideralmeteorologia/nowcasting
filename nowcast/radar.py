@@ -839,12 +839,14 @@ class RadarIngest:
     DCRS_URL = "https://redehidrometeorologica.defesacivil.rs.gov.br/graphql"
 
     def dcrs_rows(self) -> list[dict]:
-        q = ('query { tags_data(clients:["casa-militar-defesa-civil-rs"], filters:{localizacao:[{codigos:["43"],tipo:UNIDADE_FEDERATIVA}]}) '
-             '{ qualle_meteorologia { codigo name { general local } timestamp position { latitude longitude } '
-             'data { chuva { acumulado { h001 { value } h024 { value } } } temperatura { atual { value } } umidade { atual { value } } '
-             'pressaoatmos { atual { value } } vento { velocidade_media { value } velocidade_maxima { value } direcao { value } } } } } }')
-        r = _s.post(self.DCRS_URL, json={"query": q}, timeout=60)
-        r.raise_for_status()
+        q = ('query SideralStations { tags_data(clients:["casa-militar-defesa-civil-rs"], filters:{localizacao:[{codigos:["43"],tipo:UNIDADE_FEDERATIVA}]}) '
+             '{ qualle_meteorologia { codigo name { prefix general local } timestamp position { bacia latitude longitude regiao altitude } '
+             'data { rio { rio_nome { value } rio_nivel { value } } chuva { acumulado { h001 { value } h024 { value } } } temperatura { atual { value } } '
+             'umidade { atual { value } } pressaoatmos { atual { value } } radiacaosolar { atual { value } } '
+             'vento { velocidade_media { value } velocidade_maxima { value } direcao { value } } } } } }')
+        r = _s.post(self.DCRS_URL, json={"query": q}, headers={"Accept": "application/json"}, timeout=60)
+        if r.status_code != 200:
+            raise RuntimeError(f"HTTP {r.status_code}: {r.text[:200]}")
         p = r.json()
         if p.get("errors"):
             raise RuntimeError(str(p["errors"][0].get("message"))[:120])
