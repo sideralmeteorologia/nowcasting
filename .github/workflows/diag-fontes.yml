@@ -23,11 +23,7 @@ jobs:
           from nowcast import synop as S
           from datetime import datetime, timezone
           co = c.wmo_coords(); print("coords", len(co), list(co.items())[:2])
-          txt = radar._get(c.SYNOP_URL.format(h=(datetime.now(timezone.utc).hour - 1) % 24), timeout=60).text
-          reps = list(S.reports(txt)); sa = [r for r in reps if r[11:13] in ("82", "83", "86", "87")]
-          print("reports", len(reps), "sa", len(sa), sa[:3])
-          dec = [S.decode_report(r, datetime.now(timezone.utc)) for r in sa]
-          print("decoded", sum(1 for d in dec if d), "in coords", sum(1 for d in dec if d and d["wmo"] in co), dec[:2])
+          print("ls-l", radar._get(c.SYNOP_URL.rsplit("/", 1)[0] + "/ls-l", timeout=60).text[:600])
           for name in ("synop_rows", "dcrs_rows"):
               t0 = time.time()
               try:

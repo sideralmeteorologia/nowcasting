@@ -769,23 +769,40 @@ class RadarIngest:
         from . import synop as S
         coords = self.wmo_coords()
         now = datetime.now(timezone.utc)
+        # Os arquivos sn.NNNN.txt são pedaços em rodízio (não horas): a lista ls-l diz quais
+        # mudaram nas últimas horas. Pedaços já lidos ficam em cache pela data de modificação.
+        base = self.SYNOP_URL.rsplit("/", 1)[0]
+        listing = _get(f"{base}/ls-l", timeout=60).text
+        cache = getattr(self, "synop_cache", {})
+        files = re.findall(r"(\w{3}\s+\d+\s+\d\d:\d\d)\s+(sn\.\d{4}\.txt)", listing)
         latest: dict[str, dict] = {}
-        for back in range(4):
-            h = (now - timedelta(hours=back)).hour
+        keep = {}
+        for stamp, name in files:
             try:
-                text = _get(self.SYNOP_URL.format(h=h), timeout=60).text
-            except Exception as exc:
-                log(f"SYNOP {h:02d}h: {exc}")
+                mt = datetime.strptime(f"{now.year} {stamp}", "%Y %b %d %H:%M").replace(tzinfo=timezone.utc)
+            except ValueError:
                 continue
-            for rep in S.reports(text):
-                if not rep[11:13] in ("80", "81", "82", "83", "84", "85", "86", "87", "88"):
+            if mt > now + timedelta(days=1):
+                mt = mt.replace(year=now.year - 1)
+            if now - mt > timedelta(hours=7):
+                continue
+            key = f"{name}@{stamp}"
+            if key not in cache:
+                try:
+                    text = _get(f"{base}/{name}", timeout=60).text
+                except Exception as exc:
+                    log(f"SYNOP {name}: {exc}")
                     continue
+                cache[key] = [rep for rep in S.reports(text) if rep[11:13] in ("80", "81", "82", "83", "84", "85", "86", "87", "88")]
+            keep[key] = cache[key]
+            for rep in cache[key]:
                 d = S.decode_report(rep, now)
                 if not d or d["wmo"] not in coords:
                     continue
                 if d["wmo"] in latest and latest[d["wmo"]]["observedAt"] >= d["observedAt"]:
                     continue
                 latest[d["wmo"]] = d
+        self.synop_cache = keep
         out = []
         for wmo, d in latest.items():
             c = coords[wmo]
@@ -839,7 +856,7 @@ class RadarIngest:
     DCRS_URL = "https://redehidrometeorologica.defesacivil.rs.gov.br/graphql"
 
     def dcrs_rows(self) -> list[dict]:
-        q = ('query SideralStations { tags_data(clients:["casa-militar-defesa-civil-rs"], filters:{localizacao:[{codigos:["43"],tipo:UNIDADE_FEDERATIVA}]}) '
+        q = ('query SideralStations { tags_data(clients:["casa-militar-defesa-civil-rs"]) '
              '{ qualle_meteorologia { codigo name { prefix general local } timestamp position { bacia latitude longitude regiao altitude } '
              'data { rio { rio_nome { value } rio_nivel { value } } chuva { acumulado { h001 { value } h024 { value } } } temperatura { atual { value } } '
              'umidade { atual { value } } pressaoatmos { atual { value } } radiacaosolar { atual { value } } '
