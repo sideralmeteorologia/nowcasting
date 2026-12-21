@@ -14,3 +14,11 @@ def test_inumet_parse_ultimo_valor():
     r = rows[0]
     assert r["temperature"] == 25.3 and r["windSpeed"] == 18.5 and r["observedAt"] == "2026-12-21T16:00:00Z"
     assert r["network"] == "INUMET" and r["uf"] == "UY"
+
+
+def test_cge_parse():
+    from nowcast.radar import cge_parse
+    page = ("<b>Atual:</b> 32.4 °C Mãxima: 32.8 °C <b>Atual:</b> 49.3% Mãxima: 87.8% Direção: WNW "
+            "Velocidade: 10.2 km/h Rajada: 16.9 km/h Atual: 919.4 hPa")
+    v = cge_parse(page)
+    assert v == {"temperature": 32.4, "humidity": 49.3, "windSpeed": 10.2, "windGust": 16.9, "windDirection": 292.5}

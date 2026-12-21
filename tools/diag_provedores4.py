@@ -3,7 +3,7 @@ sys.path.insert(0, '.')
 from nowcast import radar
 from urllib.parse import urljoin
 ing = radar.RadarIngest.__new__(radar.RadarIngest); ing._dcrs_q = None
-for name in ('dcrs_rows', 'inumet_rows'):
+for name in ('dcrs_rows', 'cge_rows', 'inumet_rows'):
     try:
         rows = getattr(ing, name)(); print('==', name, len(rows))
         for r in rows[:3]: print('  ', json.dumps(r, ensure_ascii=False))

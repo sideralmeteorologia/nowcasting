@@ -888,6 +888,7 @@ class RadarIngest:
             if isinstance(d, dict):
                 d = d.get("value")
             return _num(d)
+        ms = lambda v: round(v * 3.6, 1) if v is not None else None  # a API publica o vento em m/s
         out = []
         for x in rows:
             pos, data, names = x.get("position") or {}, x.get("data") or {}, x.get("name") or {}
@@ -907,11 +908,29 @@ class RadarIngest:
                         "name": str(names.get("local") or names.get("general") or code).strip(), "uf": "RS",
                         "lat": la, "lon": lo, "observedAt": obs,
                         "temperature": val(data, "temperatura", "atual"), "humidity": val(data, "umidade", "atual"),
-                        "pressure": val(data, "pressaoatmos", "atual"), "windSpeed": val(data, "vento", "velocidade_media"),
-                        "windGust": val(data, "vento", "velocidade_maxima"), "windDirection": val(data, "vento", "direcao"),
+                        "pressure": val(data, "pressaoatmos", "atual"), "windSpeed": ms(val(data, "vento", "velocidade_media")),
+                        "windGust": ms(val(data, "vento", "velocidade_maxima")), "windDirection": val(data, "vento", "direcao"),
                         "rain1h": val(data, "chuva", "acumulado", "h001"), "rain24h": val(data, "chuva", "acumulado", "h024"),
                         "riverLevel": val(data, "rio", "rio_nivel"), "kind": "auto"})
         return out
+
+    # Postos do CGE/SP: o site não publica coordenadas; posição aproximada do bairro (geocodificada uma vez, revisada à mão).
+    CGE_POSTOS = [["1000887", "Penha", -23.5335, -46.5427], ["504", "Perus", -23.4075, -46.7521], ["515", "Pirituba", -23.4855, -46.7219], ["509", "Freguesia do Ó", -23.4875, -46.6951], ["510", "Santana/Tucuruvi", -23.4993, -46.6289], ["1000944", "Tremembé", -23.455, -46.611], ["1000862", "São Miguel Paulista", -23.4949, -46.4391], ["1000882", "Itaim Paulista", -23.5018, -46.3996], ["1000844", "São Mateus", -23.5983, -46.4817], ["503", "Sé - CGE", -23.5504, -46.6334], ["1000842", "Butantã", -23.5694, -46.7278], ["1000840", "Ipiranga", -23.5893, -46.6062], ["1000852", "Santo Amaro", -23.6425, -46.6999], ["1000850", "M'Boi Mirim", -23.7397, -46.7931], ["592", "Cidade Ademar", -23.673, -46.6553], ["507", "Barragem Parelheiros", -23.8273, -46.7278], ["1000300", "Marsilac", -23.9084, -46.7061], ["1000848", "Lapa", -23.5216, -46.7043], ["1000854", "Campo Limpo", -23.6362, -46.7628], ["846", "Capela do Socorro (Subprefeitura)", -23.711, -46.7], ["1000857", "Capela do Socorro", -23.6808, -46.7597], ["1000859", "Vila Formosa", -23.5661, -46.5446], ["1000860", "Mooca", -23.5607, -46.5972], ["1000864", "Itaquera", -23.5423, -46.4712], ["524", "Vila Prudente", -23.5846, -46.5834], ["540", "Vila Maria / Guilherme", -23.5132, -46.5892], ["495", "Vila Mariana", -23.5837, -46.6327], ["400", "Riacho Grande", -23.7814, -46.5281], ["1000876", "Mauá - Paço Municipal", -23.6655, -46.468], ["1000880", "Santana de Parnaíba", -23.4447, -46.9168], ["634", "Jabaquara", -23.6487, -46.6455], ["1000635", "Pinheiros", -23.5673, -46.7019]]
+
+    def cge_rows(self) -> list[dict]:
+        now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        def one(p):
+            code, name, la, lo = p
+            r = _s.get(f"https://www.cgesp.org/v3/estacao.jsp?POSTO={code}", timeout=30)
+            r.raise_for_status()
+            v = cge_parse(r.text)
+            if not v:
+                return None
+            return {"id": f"CGE:{code}", "network": "CGE/SP", "code": code, "name": name, "uf": "SP", "lat": la, "lon": lo,
+                    "observedAt": now, "kind": "auto", **v}
+        with ThreadPoolExecutor(4) as ex:
+            res = list(ex.map(lambda p: _safe(one, p), self.CGE_POSTOS))
+        return [r for r in res if r]
 
     INUMET_URL = "https://www.inumet.gub.uy/reportes/estadoActual/datos_inumet_ui_publica.mch"
 
@@ -940,7 +959,7 @@ class RadarIngest:
         have = {r["code"] for r in rows}
         noaa = [r for r in self.metar_rows() if r["code"] not in have]
         rows += inmet
-        for name, fn in (("DEFESA CIVIL RS", self.dcrs_rows), ("INUMET", self.inumet_rows), ("SYNOP", self.synop_rows), ("CEMADEN", self.cemaden_rows)):
+        for name, fn in (("DEFESA CIVIL RS", self.dcrs_rows), ("CGE/SP", self.cge_rows), ("INUMET", self.inumet_rows), ("SYNOP", self.synop_rows), ("CEMADEN", self.cemaden_rows)):
             try:
                 extra = fn()
                 if name in ("SYNOP", "INUMET"):
@@ -1044,6 +1063,30 @@ def inmet_stations(raw: list[dict], now: datetime | None = None) -> list[dict]:
     return out
 
 
+def _safe(fn, *a):
+    try:
+        return fn(*a)
+    except Exception:
+        return None
+
+
+_DIRS = {d: i * 22.5 for i, d in enumerate("N NNE NE ENE E ESE SE SSE S SSW SW WSW W WNW NW NNW".split())}
+
+
+def cge_parse(page: str) -> dict:
+    """Página de um posto do CGE: valores 'Atual' de temperatura e umidade, vento e rajada (km/h)."""
+    t = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", page))
+    def f(rx):
+        m = re.search(rx, t)
+        return _num(m.group(1).replace(",", ".")) if m else None
+    out = {"temperature": f(r"Atual:\s*(-?[\d.,]+)\s*°C"), "humidity": f(r"Atual:\s*([\d.,]+)\s*%"),
+           "windSpeed": f(r"Velocidade:\s*([\d.,]+)\s*km/h"), "windGust": f(r"Rajada:\s*([\d.,]+)\s*km/h")}
+    m = re.search(r"Dire\S*o:\s*([NSEWO]{1,3})\b", t)
+    if m:
+        out["windDirection"] = _DIRS.get(m.group(1).replace("O", "W"))
+    return out if out["temperature"] is not None or out["humidity"] is not None else {}
+
+
 def inumet_parse(d: dict, now: float) -> list[dict]:
     """observaciones[v].datos[estação][k] com data fechas[iFechas[k]]; pega o último valor de cada variável (até 3 h)."""
     ests, vars_, fechas, obs = d.get("estaciones") or [], d.get("variables") or [], d.get("fechas") or [], d.get("observaciones") or []
@@ -1084,7 +1127,7 @@ def inumet_parse(d: dict, now: float) -> list[dict]:
                     "temperature": v.get("TempAire"), "humidity": v.get("HumRelativa"), "dewpoint": v.get("TempPtoRocio"),
                     "pressure": pres, "windSpeed": kt(v.get("IntViento")), "windGust": kt(v.get("IntRafaga")),
                     "windDirection": v.get("DirViento"), "visibility": (v["Visibilidad"] * 1000 if v.get("Visibilidad") is not None else None),
-                    "rain1h": v.get("PrecipHoraria", v.get("Precipitacion")), "kind": "auto" if e.get("tipoAutomatica") else "synop"})
+                    "rain1h": v.get("precipHoraria"), "kind": "auto" if e.get("tipoAutomatica") else "synop"})
     return out
 
 
