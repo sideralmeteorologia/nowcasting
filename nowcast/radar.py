@@ -728,6 +728,158 @@ class RadarIngest:
                 raw += rows
         return inmet_stations(raw)
 
+    # ---------- SYNOP (rede mundial da OMM): estações do INMET e dos países vizinhos.
+    # Boletins brutos da NOAA (tgftp, um arquivo por hora UTC); coordenadas pelo catálogo
+    # do INMET (código OMM no CD_OSCAR) e, para os outros países, pelo ISD da NOAA.
+    SYNOP_URL = "https://tgftp.nws.noaa.gov/SL.us008001/DF.an/DC.sflnd/DS.synop/sn.{h:04d}.txt"
+    SA_BOX = (-60.0, -92.0, 15.0, -25.0)  # s, w, n, e
+
+    def wmo_coords(self) -> dict[str, dict]:
+        if time.time() - getattr(self, "wmo_at", 0) < 86400 and getattr(self, "wmo", None):
+            return self.wmo
+        out: dict[str, dict] = {}
+        s0, w0, n0, e0 = self.SA_BOX
+        try:
+            import csv
+            text = _get("https://www.ncei.noaa.gov/pub/data/noaa/isd-history.csv", timeout=90).text
+            for r in csv.DictReader(io.StringIO(text)):
+                usaf, lat, lon = r.get("USAF", ""), r.get("LAT", ""), r.get("LON", "")
+                if len(usaf) != 6 or not usaf.endswith("0") or not lat or not lon or (r.get("END") or "") < "2025":
+                    continue
+                la, lo = float(lat), float(lon)
+                if s0 <= la <= n0 and w0 <= lo <= e0:
+                    out[usaf[:5]] = {"lat": la, "lon": lo, "name": (r.get("STATION NAME") or usaf[:5]).title(), "uf": r.get("STATE") or None}
+        except Exception as exc:
+            log(f"ISD (coordenadas OMM): {exc}")
+        for kind in ("M", "T"):  # o catálogo do INMET é mais preciso para o Brasil
+            try:
+                for r in _get(f"https://apitempo.inmet.gov.br/estacoes/{kind}", timeout=60).json():
+                    oscar = str(r.get("CD_OSCAR") or "")
+                    m = re.search(r"-(\d{5})$", oscar)
+                    la, lo = _num(r.get("VL_LATITUDE")), _num(r.get("VL_LONGITUDE"))
+                    if m and la is not None and lo is not None:
+                        out[m.group(1)] = {"lat": la, "lon": lo, "name": str(r.get("DC_NOME") or m.group(1)).title(), "uf": r.get("SG_ESTADO")}
+            except Exception as exc:
+                log(f"INMET catálogo {kind}: {exc}")
+        if out:
+            self.wmo, self.wmo_at = out, time.time()
+        return getattr(self, "wmo", out)
+
+    def synop_rows(self) -> list[dict]:
+        from . import synop as S
+        coords = self.wmo_coords()
+        now = datetime.now(timezone.utc)
+        latest: dict[str, dict] = {}
+        for back in range(4):
+            h = (now - timedelta(hours=back)).hour
+            try:
+                text = _get(self.SYNOP_URL.format(h=h), timeout=60).text
+            except Exception as exc:
+                log(f"SYNOP {h:02d}h: {exc}")
+                continue
+            for rep in S.reports(text):
+                if not rep[11:13] in ("80", "81", "82", "83", "84", "85", "86", "87", "88"):
+                    continue
+                d = S.decode_report(rep, now)
+                if not d or d["wmo"] not in coords:
+                    continue
+                if d["wmo"] in latest and latest[d["wmo"]]["observedAt"] >= d["observedAt"]:
+                    continue
+                latest[d["wmo"]] = d
+        out = []
+        for wmo, d in latest.items():
+            c = coords[wmo]
+            if datetime.strptime(d["observedAt"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc) < now - timedelta(hours=7):
+                continue
+            out.append({"id": f"SYNOP:{wmo}", "network": "SYNOP", "code": wmo, "name": c["name"], "uf": c.get("uf"),
+                        "lat": c["lat"], "lon": c["lon"], "observedAt": d["observedAt"],
+                        "temperature": d.get("temperature"), "humidity": d.get("humidity"), "pressure": d.get("pressure"),
+                        "dewpoint": d.get("dewpoint"), "windSpeed": d.get("windSpeed"), "windGust": d.get("windGust"),
+                        "windDirection": d.get("windDirection"), "rain1h": d.get("rain1h"), "rain24h": d.get("rain24h"),
+                        "visibility": d.get("visibility"), "kind": "synop"})
+        return out
+
+    # ---------- CEMADEN: pluviômetros automáticos (chuva acumulada em 24 h), dados públicos
+    CEMADEN_URL = "https://resources.cemaden.gov.br/dados/311_24.json"
+
+    def cemaden_rows(self) -> list[dict]:
+        r = _get(self.CEMADEN_URL, timeout=90)
+        m = re.fullmatch(r"\s*\w+\((.*)\)\s*;?\s*", r.content.decode("utf-8", "replace"), re.DOTALL)
+        raw = json.loads(m.group(1) if m else r.content)
+        block = raw[0] if isinstance(raw, list) and raw and isinstance(raw[0], dict) else raw if isinstance(raw, dict) else {}
+        upd = block.get("atualizado")
+        obs = None
+        for fmt in ("%Y-%m-%d %H:%M:%S", "%d/%m/%Y %H:%M:%S", "%d/%m/%Y %H:%M", "%Y-%m-%dT%H:%M:%S"):
+            try:
+                obs = datetime.strptime(str(upd), fmt).replace(tzinfo=timezone(timedelta(hours=-3))).astimezone(timezone.utc)
+                break
+            except (TypeError, ValueError):
+                pass
+        obs_iso = (obs or datetime.now(timezone.utc)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        out, seen = [], set()
+        for x in block.get("estacao") or []:
+            if not isinstance(x, dict):
+                continue
+            try:
+                if int(x.get("idtipoestacao") or 0) != 1 or int(x.get("status") or 0) != 0:
+                    continue
+            except (TypeError, ValueError):
+                continue
+            la, lo = _num(x.get("latitude")), _num(x.get("longitude"))
+            code = str(x.get("codestacao") or x.get("idestacao") or "").strip()
+            if la is None or lo is None or not code or code in seen or not (-35.8 <= la <= 6.8 and -75.5 <= lo <= -30):
+                continue
+            seen.add(code)
+            out.append({"id": f"CEMADEN:{code}", "network": "CEMADEN", "code": code,
+                        "name": str(x.get("nomeestacao") or "Pluviômetro").strip(), "uf": (x.get("uf") or None),
+                        "lat": la, "lon": lo, "observedAt": obs_iso, "rain24h": _num(x.get("acumulado")), "kind": "pluvio"})
+        return out
+
+    # ---------- Defesa Civil do RS: rede hidrometeorológica estadual (dados abertos)
+    DCRS_URL = "https://redehidrometeorologica.defesacivil.rs.gov.br/graphql"
+
+    def dcrs_rows(self) -> list[dict]:
+        q = ('query { tags_data(clients:["casa-militar-defesa-civil-rs"], filters:{localizacao:[{codigos:["43"],tipo:UNIDADE_FEDERATIVA}]}) '
+             '{ qualle_meteorologia { codigo name { general local } timestamp position { latitude longitude } '
+             'data { chuva { acumulado { h001 { value } h024 { value } } } temperatura { atual { value } } umidade { atual { value } } '
+             'pressaoatmos { atual { value } } vento { velocidade_media { value } velocidade_maxima { value } direcao { value } } } } } }')
+        r = _s.post(self.DCRS_URL, json={"query": q}, timeout=60)
+        r.raise_for_status()
+        p = r.json()
+        if p.get("errors"):
+            raise RuntimeError(str(p["errors"][0].get("message"))[:120])
+        tags = (p.get("data") or {}).get("tags_data")
+        rows = []
+        for g in tags if isinstance(tags, list) else [tags] if isinstance(tags, dict) else []:
+            v = g.get("qualle_meteorologia") if isinstance(g, dict) else None
+            rows += [x for x in (v if isinstance(v, list) else [v] if isinstance(v, dict) else []) if isinstance(x, dict)]
+        def val(d, *path):
+            for k in path:
+                d = d.get(k) if isinstance(d, dict) else None
+            if isinstance(d, dict):
+                d = d.get("value")
+            return _num(d)
+        out = []
+        for x in rows:
+            pos, data, names = x.get("position") or {}, x.get("data") or {}, x.get("name") or {}
+            la, lo, code = _num(pos.get("latitude")), _num(pos.get("longitude")), str(x.get("codigo") or "").strip()
+            if la is None or lo is None or not code:
+                continue
+            ts = x.get("timestamp")
+            try:
+                obs = datetime.fromisoformat(str(ts).replace("Z", "+00:00")).astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            except ValueError:
+                obs = None
+            out.append({"id": f"DCRS:{code}", "network": "DEFESA CIVIL RS", "code": code,
+                        "name": str(names.get("local") or names.get("general") or code).strip(), "uf": "RS",
+                        "lat": la, "lon": lo, "observedAt": obs,
+                        "temperature": val(data, "temperatura", "atual"), "humidity": val(data, "umidade", "atual"),
+                        "pressure": val(data, "pressaoatmos", "atual"), "windSpeed": val(data, "vento", "velocidade_media"),
+                        "windGust": val(data, "vento", "velocidade_maxima"), "windDirection": val(data, "vento", "direcao"),
+                        "rain1h": val(data, "chuva", "acumulado", "h001"), "rain24h": val(data, "chuva", "acumulado", "h024"),
+                        "kind": "auto"})
+        return out
+
     def stations_cycle(self) -> int:
         if time.time() - self.last_stations < 600:
             return 0
@@ -748,6 +900,16 @@ class RadarIngest:
         have = {r["code"] for r in rows}
         noaa = [r for r in self.metar_rows() if r["code"] not in have]
         rows += inmet
+        for name, fn in (("SYNOP", self.synop_rows), ("CEMADEN", self.cemaden_rows), ("DEFESA CIVIL RS", self.dcrs_rows)):
+            try:
+                extra = fn()
+                if name == "SYNOP":
+                    extra = _far_from(extra, rows + noaa, km=3.0)  # aeroporto que já veio por METAR
+                rows += extra
+                src[name] = {"count": len(extra), "ok": bool(extra)}
+            except Exception as exc:
+                log(f"{name} estações: {str(exc)[:160]}")
+                src[name] = {"count": 0, "ok": False}
         rows += noaa
         src["METAR (NOAA)"] = {"count": len(noaa), "ok": bool(noaa)}
         keys = ["id", "network", "code", "name", "uf", "lat", "lon", "observedAt", "temperature", "humidity", "pressure", "dewpoint",
@@ -839,5 +1001,29 @@ def inmet_stations(raw: list[dict], now: datetime | None = None) -> list[dict]:
             "rain24h": round(sum(rain24), 1) if len(rain24) >= 12 else None,
             "riverLevel": None, "visibility": None, "weather": None, "kind": "auto",
         })
+    return out
+
+
+def _far_from(rows: list[dict], others: list[dict], km: float) -> list[dict]:
+    """Remove de rows as estações a menos de km de alguma de others (duplicatas)."""
+    import math
+    cell = {}
+    for o in others:
+        if o.get("lat") is None or o.get("lon") is None:
+            continue
+        cell.setdefault((math.floor(o["lat"] * 10), math.floor(o["lon"] * 10)), []).append(o)
+    out = []
+    for r in rows:
+        la, lo = r["lat"], r["lon"]
+        near = False
+        ci, cj = math.floor(la * 10), math.floor(lo * 10)
+        for dla in (-1, 0, 1):
+            for dlo in (-1, 0, 1):
+                for o in cell.get((ci + dla, cj + dlo), []):
+                    dx = (o["lon"] - lo) * 111.32 * math.cos(math.radians(la)); dy = (o["lat"] - la) * 110.57
+                    if dx * dx + dy * dy < km * km:
+                        near = True
+        if not near:
+            out.append(r)
     return out
 

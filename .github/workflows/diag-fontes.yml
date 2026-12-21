@@ -6,31 +6,28 @@ permissions:
 jobs:
   diag:
     runs-on: ubuntu-latest
-    timeout-minutes: 8
+    timeout-minutes: 10
     steps:
-      - name: Testar fontes
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -r requirements.txt
+      - name: Testar as fontes novas
         run: |
           python3 - <<'PY'
-          import urllib.request, datetime, gzip
-          d = datetime.datetime.now(datetime.timezone.utc)
-          UA = "sideral-nowcasting/1.0 (+https://github.com/sideralmeteorologia/nowcasting)"
-          import re
-          page = urllib.request.urlopen(urllib.request.Request("https://mapainterativo.cemaden.gov.br/", headers={"User-Agent": UA}), timeout=60).read().decode("utf8", "replace")
-          for m in re.finditer(r"(?i)pluvi|hidrol|agromet|geotec", page):
-              print("PG", repr(page[max(0, m.start() - 200):m.start() + 120]))
-              break
-          calls = sorted(set(re.findall(r"\w+\(\s*['\"]?(\d{1,4})['\"]?\s*[,)]", page)), key=int)
-          print("CALLS", calls[:60])
-          urls = [f"https://mapservices.cemaden.gov.br/MapaInterativoWS/resources/layer/id/{i}" for i in range(1, 16)]
-          for u in urls:
-              print("=" * 70, "\n", u)
-              req = urllib.request.Request(u, headers={"User-Agent": UA, "Accept-Encoding": "gzip"})
+          import time, json
+          from nowcast import radar
+          c = radar.RadarIngest.__new__(radar.RadarIngest)
+          for name in ("synop_rows", "cemaden_rows", "dcrs_rows"):
+              t0 = time.time()
               try:
-                  r = urllib.request.urlopen(req, timeout=60); body = r.read(); st = r.status; hd = dict(r.headers)
-              except urllib.error.HTTPError as e:
-                  body = e.read(); st = e.code; hd = dict(e.headers)
+                  rows = getattr(c, name)()
+                  nets = {}
+                  for r in rows: nets[r["network"]] = nets.get(r["network"], 0) + 1
+                  print(name, len(rows), nets, f"{time.time()-t0:.0f}s")
+                  for r in rows[:2]: print("  ", json.dumps(r, ensure_ascii=False)[:400])
               except Exception as e:
-                  print("ERRO:", type(e).__name__, e); continue
-              if hd.get("Content-Encoding", "").lower() == "gzip": body = gzip.decompress(body)
-              print("status", st, hd.get("Content-Type"), len(body)); print(repr(body[:350]))
+                  print(name, "FALHOU", type(e).__name__, str(e)[:300])
           PY
