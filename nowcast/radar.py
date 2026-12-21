@@ -684,29 +684,49 @@ class RadarIngest:
                     out.append(r)
         return out
 
-    # Estações automáticas do INMET (dados públicos e gratuitos). O dia inteiro de
-    # todas as estações vem numa chamada; hoje e ontem (UTC) dão a chuva de 24 h.
-    INMET_API = "https://apitempo.inmet.gov.br/estacao/dados"
+    # Estações automáticas do INMET. Desde 2024 os dados horários só saem pela rota com
+    # token (as rotas públicas respondem 204, sem conteúdo). O token é gratuito: pedido por
+    # e-mail ao INMET e guardado no segredo INMET_TOKEN do repositório.
+    # Uma chamada traz todas as estações de uma hora (UTC); horas fechadas ficam em cache e
+    # a cada ciclo só as 3 mais recentes são pedidas de novo (dados que chegam atrasados).
+    INMET_API = "https://apitempo.inmet.gov.br/token/estacao/dados"
 
-    def inmet_day(self, day: str) -> list[dict]:
+    def inmet_hour(self, t: datetime, token: str) -> list[dict]:
+        key = t.strftime("%Y-%m-%d %H")
         cache = getattr(self, "inmet_cache", {})
-        hit = cache.get(day)
-        today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-        if hit and (day != today and time.time() - hit[0] < 6 * 3600):
-            return hit[1]
-        r = _get(f"{self.INMET_API}/{day}", timeout=90, tries=2)
-        rows = r.json()
-        if not isinstance(rows, list):
-            raise RuntimeError(f"INMET {day}: resposta inesperada")
-        cache[day] = (time.time(), rows)
-        for k in [k for k in cache if k < (datetime.now(timezone.utc) - timedelta(days=2)).strftime("%Y-%m-%d")]:
-            cache.pop(k, None)
-        self.inmet_cache = cache
+        fresh = datetime.now(timezone.utc) - t < timedelta(hours=3)
+        if key in cache and not fresh:
+            return cache[key]
+        try:
+            r = _s.get(f"{self.INMET_API}/{t:%Y-%m-%d}/{t:%H}00/{token}", timeout=60)
+        except requests.RequestException as exc:
+            # a mensagem original traz a URL, que contém o token: não vai para o log público
+            raise RuntimeError(f"INMET {key}: {type(exc).__name__}") from None
+        if r.status_code == 204 or not r.content:
+            rows = []
+        elif r.status_code != 200:
+            raise RuntimeError(f"INMET {key}: HTTP {r.status_code}")
+        else:
+            rows = r.json()
+            if not isinstance(rows, list):
+                raise RuntimeError(f"INMET {key}: resposta inesperada")
+        cache[key] = rows
+        limit = (datetime.now(timezone.utc) - timedelta(hours=30)).strftime("%Y-%m-%d %H")
+        self.inmet_cache = {k: v for k, v in cache.items() if k >= limit}
         return rows
 
     def inmet_rows(self) -> list[dict]:
-        return inmet_stations(self.inmet_day((datetime.now(timezone.utc) - timedelta(days=1)).strftime("%Y-%m-%d"))
-                              + self.inmet_day(datetime.now(timezone.utc).strftime("%Y-%m-%d")))
+        import os
+        token = os.environ.get("INMET_TOKEN", "").strip()
+        if not token:
+            raise RuntimeError("sem INMET_TOKEN (peça o token ao INMET e cadastre o segredo)")
+        now = datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0)
+        hours = [now - timedelta(hours=h) for h in range(25)]
+        raw = []
+        with ThreadPoolExecutor(4) as pool:
+            for rows in pool.map(lambda t: _safe(lambda tt: self.inmet_hour(tt, token), t) or [], hours):
+                raw += rows
+        return inmet_stations(raw)
 
     def stations_cycle(self) -> int:
         if time.time() - self.last_stations < 600:
