@@ -269,6 +269,9 @@ class RadarIngest:
         self.trash: list[tuple[float, str]] = []
         self.last_stations = 0.0
         self._dcrs_q = None
+        self.hist = None
+        self.hist_put: dict[str, float] = {}
+        self._inumet_raw = None
 
     # ---------- índice
     def load(self) -> None:
@@ -938,6 +941,7 @@ class RadarIngest:
     def inumet_rows(self) -> list[dict]:
         """Estações do INUMET (Uruguai) e algumas do SMN argentino: um único JSON público com as últimas 72 h."""
         d = _s.get(self.INUMET_URL, timeout=60).json()
+        self._inumet_raw = d
         return inumet_parse(d, time.time())
 
     def stations_cycle(self) -> int:
@@ -977,7 +981,71 @@ class RadarIngest:
         payload = {"updated": iso(time.time()), "fields": keys, "rows": [[r.get(k) for k in keys] for r in rows], "sources": src}
         self.store.put("stations.json.gz", gzip.compress(json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode(), 6, mtime=0), "application/gzip")
         self.last_stations = time.time()
+        try:
+            self.history_cycle(rows)
+        except Exception as exc:
+            log(f"histórico das estações: {exc}")
         return len(rows)
+
+    # ---------- histórico horário (meteogramas)
+    def history_cycle(self, rows: list[dict]) -> None:
+        from . import history as H
+        now = time.time()
+        if self.hist is None:
+            h = H.History()
+            for kind, name in H.FILES.items():
+                try:
+                    old = self.store.get(name)
+                    if old:
+                        log(f"histórico {kind}: {h.load(old, kind)} estações")
+                except Exception as exc:
+                    log(f"histórico {kind} ilegível, recomeçando: {exc}")
+            self.hist = h
+            self.history_backfill(rows, now)
+        h = self.hist
+        for r in rows:
+            h.add(r, now)
+        for r in inumet_series(self._inumet_raw or {}):
+            h.add(r, now)
+        for kind, name in H.FILES.items():
+            # no máximo uma publicação a cada 20 min por arquivo
+            if kind in h.changed and now - self.hist_put.get(kind, 0) > 1200:
+                data = h.dump(kind, now)
+                self.store.put(name, data, "application/gzip")
+                self.hist_put[kind] = now
+                h.changed.discard(kind)
+                log(f"{name}: {len(data) // 1024} KB")
+
+    def history_backfill(self, rows: list[dict], now: float) -> None:
+        """No início de cada execução: preenche as últimas 24 h de METAR e SYNOP que faltaram enquanto o coletor esteve parado."""
+        from . import history as H, synop as S
+        ids = {r["code"]: r["id"] for r in rows if r.get("kind") == "metar"}
+        def cyc(hh):
+            return H.metar_cycle(_get(H.CYCLE_URL.format(h=hh), timeout=90).content.decode("latin-1"), ids)
+        n = 0
+        with ThreadPoolExecutor(4) as pool:
+            for lst in pool.map(lambda x: _safe(cyc, x) or [], range(24)):
+                for r in lst:
+                    self.hist.add(r, now); n += 1
+        wmo = {r["code"]: r["id"] for r in rows if r.get("network") == "SYNOP"}
+        ref, m = datetime.now(timezone.utc), 0
+        base = self.SYNOP_URL.rsplit("/", 1)[0]
+        names = []
+        for stamp, name in re.findall(r"(\w{3}\s+\d+\s+\d\d:\d\d)\s+(sn\.\d{4}\.txt)", _get(f"{base}/ls-l", timeout=60).text):
+            try:
+                mt = datetime.strptime(f"{ref.year} {stamp}", "%Y %b %d %H:%M").replace(tzinfo=timezone.utc)
+            except ValueError:
+                continue
+            if timedelta(0) <= ref - mt <= timedelta(hours=25):
+                names.append(name)
+        def syn(name):
+            return [S.decode_report(rep, ref) for rep in S.reports(_get(f"{base}/{name}", timeout=60).text) if rep[11:13] in ("80", "81", "82", "83", "84", "85", "86", "87", "88")]
+        with ThreadPoolExecutor(6) as pool:
+            for lst in pool.map(lambda x: _safe(syn, x) or [], names):
+                for d in lst:
+                    if d and d["wmo"] in wmo:
+                        self.hist.add({**d, "id": wmo[d["wmo"]], "kind": "synop"}, now); m += 1
+        log(f"histórico recuperado: {n} METAR, {m} SYNOP")
 
     def cycle(self) -> None:
         for name, fn in (("cptec", self.cptec_cycle), ("redemet", self.redemet_cycle), ("simepar", self.simepar_cycle),
@@ -1086,6 +1154,29 @@ def cge_parse(page: str) -> dict:
     if m:
         out["windDirection"] = _DIRS.get(m.group(1).replace("O", "W"))
     return out if out["temperature"] is not None or out["humidity"] is not None else {}
+
+
+def inumet_series(d: dict) -> list[dict]:
+    """Todas as horas do arquivo do INUMET (72 h), para o histórico dos meteogramas."""
+    ests, vars_, fechas, obs = d.get("estaciones") or [], d.get("variables") or [], d.get("fechas") or [], d.get("observaciones") or []
+    names = {"TempAire": "temperature", "HumRelativa": "humidity", "TempPtoRocio": "dewpoint", "PresAtmMar": "pressure",
+             "IntViento": "windSpeed", "IntRafaga": "windGust", "DirViento": "windDirection", "precipHoraria": "rain1h"}
+    rows: dict[tuple[int, int], dict] = {}
+    for v, o in zip(vars_, obs):
+        f = names.get(str(v.get("idStr") or ""))
+        if not f:
+            continue
+        idx = o.get("iFechas") or []
+        for si, serie in enumerate(o.get("datos") or []):
+            if si >= len(ests):
+                break
+            for k, raw in zip(idx, serie or []):
+                val = _num(raw)
+                if val is None or not 0 <= k < len(fechas):
+                    continue
+                row = rows.setdefault((si, k), {"id": f"INUMET:{ests[si].get('id')}", "kind": "auto", "observedAt": str(fechas[k])})
+                row[f] = round(val * 1.852, 1) if f in ("windSpeed", "windGust") else val
+    return list(rows.values())
 
 
 def inumet_parse(d: dict, now: float) -> list[dict]:

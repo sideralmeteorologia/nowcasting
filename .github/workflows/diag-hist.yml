@@ -1,0 +1,29 @@
+name: diag-hist
+on: {workflow_dispatch: {}}
+jobs:
+  d:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with: {python-version: "3.12", cache: pip}
+      - run: pip install -q -r requirements.txt
+      - env: {REDEMET_API_KEY: "${{ secrets.REDEMET_API_KEY }}"}
+        run: |
+          python -u - <<'P'
+          import time, gzip, json, collections
+          from pathlib import Path
+          from nowcast.publish import LocalStore
+          from nowcast.radar import RadarIngest
+          st = LocalStore(Path('/tmp/o')); st.open()
+          r = RadarIngest(st); t = time.time()
+          print('estações', r.stations_cycle(), round(time.time()-t), 's')
+          for f in ('stations_history.json.gz', 'stations_history_rain.json.gz'):
+              b = st.get(f)
+              if not b: print(f, 'NÃO GEROU'); continue
+              d = json.loads(gzip.decompress(b)); print(f, len(b)//1024, 'KB', len(d['stations']), 'estações')
+              c = collections.defaultdict(list)
+              for k, v in d['stations'].items(): c[k.split(':')[0]].append(max(sum(x is not None for x in col) if col else 0 for col in v))
+              for k, v in c.items(): print('  ', k, len(v), 'horas/estação: média', round(sum(v)/len(v), 1), 'máx', max(v))
+          P

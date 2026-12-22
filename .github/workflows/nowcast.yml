@@ -3,6 +3,9 @@ name: Nowcasting GOES-19 (satélite e raios)
 # Uma execução por vez. No modo "loop" cada execução processa os arquivos novos
 # assim que aparecem no bucket da NOAA e se encerra sozinha após ~2 h 50 min;
 # o agendamento seguinte (que fica na fila) assume logo em seguida.
+# O GitHub pula muitos horários do agendamento; por isso cada execução, ao terminar,
+# chama a próxima (o cron fica só de reserva). Para desligar essa corrente, crie a
+# variável do repositório NOWCAST_CHAIN=off (Settings > Secrets and variables > Actions).
 # Para voltar a execuções curtas, crie a variável do repositório NOWCAST_MODE=once.
 on:
   schedule:
@@ -20,12 +23,16 @@ concurrency:
 
 permissions:
   contents: write
+  actions: write
 
 jobs:
   nowcast:
     runs-on: ubuntu-latest
     timeout-minutes: 190
     steps:
+      - name: Marcar início
+        run: echo "T0=$(date +%s)" >> "$GITHUB_ENV"
+
       - uses: actions/checkout@v5
 
       - uses: actions/setup-python@v6
@@ -59,3 +66,17 @@ jobs:
             git commit -m "manter agendamento ativo"
             git push
           fi
+
+      # Freio: se a execução caiu em menos de 10 min (erro de código, API fora), não chama a
+      # próxima, para não ficar repetindo o erro sem parar; o cron tenta de novo depois.
+      - name: Chamar a próxima execução
+        if: ${{ !cancelled() && vars.NOWCAST_CHAIN != 'off' && inputs.mode != 'once' }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          dur=$(( $(date +%s) - T0 ))
+          if [ "$dur" -lt 600 ]; then
+            echo "Durou só ${dur}s: não encadeia."
+            exit 0
+          fi
+          gh workflow run nowcast.yml --ref main -R "$GITHUB_REPOSITORY"
