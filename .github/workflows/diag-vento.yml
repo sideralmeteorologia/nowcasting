@@ -17,18 +17,20 @@ jobs:
           from urllib.parse import urljoin
           B="https://redehidrometeorologica.defesacivil.rs.gov.br/"
           h=requests.get(B,timeout=40,headers={"User-Agent":"Mozilla/5.0"}).text
-          for src in re.findall(r'<script[^>]+src=["\']([^"\']+)',h):
-              t=requests.get(urljoin(B,src),timeout=60).text
-              print("JS",src,len(t))
-              seen=0
-              for m in re.finditer(r'velocidade_m[a-z]+|km/h|m/s\b|3\.6',t):
-                  a=t[max(0,m.start()-130):m.end()+130].replace("\n"," ")
-                  print("..",m.group(0),"::",a); seen+=1
-                  if seen>45: break
+          fila=[urljoin(B,x) for x in re.findall(r'<script[^>]+src=["\']([^"\']+)',h)]; vis=set()
+          while fila:
+              u=fila.pop(0)
+              if u in vis or len(vis)>80: continue
+              vis.add(u); t=requests.get(u,timeout=60).text
+              for y in re.findall(r'["\'](?:\./|/?assets/)([\w.-]+\.js)["\']',t): fila.append(urljoin(B,"assets/"+y))
+              hits=[m for m in re.finditer(r'\.velocidade_m[a-z]+|vento[\w.?]*|km/h|m/s\b',t)]
+              print("JS",u.rsplit("/",1)[1],len(t),len(hits))
+              for m in [m for m in hits if re.search(r'km/h|m/s|velocidade_m',m.group(0))][:30]:
+                  print("..",m.group(0),"::",t[max(0,m.start()-170):m.end()+170].replace("\n"," "))
           from nowcast import radar as R
           import inspect
           cls=[c for n,c in vars(R).items() if inspect.isclass(c) and hasattr(c,"dcrs_query")][0]
-          o=object.__new__(cls)
+          o=object.__new__(cls); o._dcrs_q=None; print("Q ::",re.sub(r"\s+"," ",o.dcrs_query())[:3000])
           q=o.dcrs_query() if True else ""
           r=requests.post(cls.DCRS_URL,json={"query":q},timeout=60).json()
           tags=r["data"]["tags_data"]; rows=[]
