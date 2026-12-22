@@ -1,0 +1,39 @@
+name: diag-vento
+on:
+  push:
+    paths: [".github/workflows/diag-vento.yml"]
+jobs:
+  d:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with: {python-version: "3.12"}
+      - run: pip install -q -r requirements.txt
+      - run: |
+          python - <<'PY'
+          import re,json,requests
+          from urllib.parse import urljoin
+          B="https://redehidrometeorologica.defesacivil.rs.gov.br/"
+          h=requests.get(B,timeout=40,headers={"User-Agent":"Mozilla/5.0"}).text
+          for src in re.findall(r'<script[^>]+src=["\']([^"\']+)',h):
+              t=requests.get(urljoin(B,src),timeout=60).text
+              print("JS",src,len(t))
+              seen=0
+              for m in re.finditer(r'velocidade_m[a-z]+|km/h|m/s\b|3\.6',t):
+                  a=t[max(0,m.start()-130):m.end()+130].replace("\n"," ")
+                  print("..",m.group(0),"::",a); seen+=1
+                  if seen>45: break
+          from nowcast import radar as R
+          import inspect
+          cls=[c for n,c in vars(R).items() if inspect.isclass(c) and hasattr(c,"dcrs_query")][0]
+          o=object.__new__(cls)
+          q=o.dcrs_query() if True else ""
+          r=requests.post(cls.DCRS_URL,json={"query":q},timeout=60).json()
+          tags=r["data"]["tags_data"]; rows=[]
+          for g in (tags if isinstance(tags,list) else [tags]):
+              v=g.get("qualle_meteorologia"); rows+= v if isinstance(v,list) else [v]
+          for x in rows[:4]+[y for y in rows if "Mostardas" in str(y.get("name")) or "Alegrete" in str(y.get("name")) or "Pelotas" in str(y.get("name"))][:6]:
+              print(json.dumps({"n":x.get("name"),"t":x.get("timestamp"),"v":(x.get("data") or {}).get("vento")},ensure_ascii=False)[:900])
+          PY
