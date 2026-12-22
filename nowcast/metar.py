@@ -59,7 +59,7 @@ def decode(raw: str) -> dict:
             wx.append(tok)
     t, d = out.get("temperature"), out.get("dewpoint")
     if t is not None and d is not None:
-        out["humidity"] = round(100 * math.exp(17.625 * d / (243.04 + d)) / math.exp(17.625 * t / (243.04 + t)), 1)
+        out["humidity"] = min(100.0, round(100 * math.exp(17.625 * d / (243.04 + d)) / math.exp(17.625 * t / (243.04 + t)), 1))
     if wx:
         out["weather"] = " ".join(wx)
     if clouds:
