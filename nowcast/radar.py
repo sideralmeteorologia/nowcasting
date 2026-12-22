@@ -829,11 +829,14 @@ class RadarIngest:
         m = re.fullmatch(r"\s*\w+\((.*)\)\s*;?\s*", r.content.decode("utf-8", "replace"), re.DOTALL)
         raw = json.loads(m.group(1) if m else r.content)
         block = raw[0] if isinstance(raw, list) and raw and isinstance(raw[0], dict) else raw if isinstance(raw, dict) else {}
-        upd = block.get("atualizado")
+        upd = str(block.get("atualizado") or "").strip()
+        zone = timezone(timedelta(hours=-3))
+        if upd.upper().endswith("UTC"):          # hoje vem "2026-12-22 17:40:44 UTC"
+            upd, zone = upd[:-3].strip(), timezone.utc
         obs = None
         for fmt in ("%Y-%m-%d %H:%M:%S", "%d/%m/%Y %H:%M:%S", "%d/%m/%Y %H:%M", "%Y-%m-%dT%H:%M:%S"):
             try:
-                obs = datetime.strptime(str(upd), fmt).replace(tzinfo=timezone(timedelta(hours=-3))).astimezone(timezone.utc)
+                obs = datetime.strptime(upd, fmt).replace(tzinfo=zone).astimezone(timezone.utc)
                 break
             except (TypeError, ValueError):
                 pass
