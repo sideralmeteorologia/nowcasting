@@ -1,0 +1,23 @@
+name: diag-cemaden
+on:
+  push:
+    paths: [".github/workflows/diag-cemaden.yml"]
+jobs:
+  d:
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - run: |
+          pip install -q requests; python - <<'PY'
+          import requests,json,re
+          for h in (1,3,6,12,24,48,72,96):
+              u=f"https://resources.cemaden.gov.br/dados/311_{h}.json"
+              try:
+                  r=requests.get(u,timeout=60,headers={"User-Agent":"Mozilla/5.0"}); t=r.content.decode("utf-8","replace")
+                  m=re.fullmatch(r"\s*\w+\((.*)\)\s*;?\s*",t,re.S); j=json.loads(m.group(1) if m else t) if r.status_code==200 else None
+                  b=j[0] if isinstance(j,list) else j
+                  E=[x for x in (b or {}).get("estacao",[]) if str(x.get("idtipoestacao"))=="1"]
+                  A=[float(x["acumulado"]) for x in E if x.get("acumulado") not in (None,"","-")]
+                  print("CEM",h,r.status_code,len(t),(b or {}).get("atualizado"),len(E),len(A),max(A) if A else None,sum(a>0.2 for a in A),json.dumps(E[0],ensure_ascii=False)[:300] if E and h in(1,24) else "")
+              except Exception as e: print("CEM",h,type(e).__name__,str(e)[:150])
+          PY
