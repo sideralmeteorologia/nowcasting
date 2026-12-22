@@ -35,6 +35,7 @@ NODATA = -32768
 TILE = 6                 # 6 x 6 pontos por bloco
 NEAR_KM = 40.0           # vizinhança das tempestades (modelos que resolvem convecção)
 KEEP_PREVIOUS = 2        # rodadas anteriores guardadas para comparar
+REVISION = {"g-cmc-gdps": 2}     # mudar refaz só o modelo citado
 
 # nome -> escala do inteiro
 SCALE = {
@@ -292,6 +293,13 @@ def _span(step_range) -> tuple[int, int] | None:
     return None if not m else (int(m.group(1)), int(m.group(2) or m.group(1)))
 
 
+def _coarse(rate: np.ndarray) -> bool:
+    """Taxa arredondada em 0,001 kg/m²/s (degraus de 3,6 mm/h) apaga a chuva fraca: melhor
+    não mostrar do que mostrar 0 mm. O coletor publicava assim até dezembro de 2026."""
+    wet = rate[np.isfinite(rate) & (rate > 0)]
+    return bool(wet.size and np.allclose(wet * 1000, np.rint(wet * 1000), atol=1e-3))
+
+
 def nwp_fields(group: str, hour: int, fields: list[tuple[dict, np.ndarray]]) -> dict[str, np.ndarray]:
     """Campos de um horário -> variáveis do meteograma. ``_acc``/``_step``/``_rate`` são
     chuva acumulada desde o início, chuva do intervalo e taxa (resolvidas no cubo)."""
@@ -339,7 +347,8 @@ def nwp_fields(group: str, hour: int, fields: list[tuple[dict, np.ndarray]]) -> 
                 out["_step"] = mm
             continue
         if short == "prate":
-            out["_rate"] = v                     # kg/m²/s
+            if not _coarse(v):
+                out["_rate"] = v                 # kg/m²/s
             continue
         spec = _NWP.get((short, level))
         if spec is None:
@@ -499,9 +508,13 @@ def mm_cube(run_id: str, init: str, hours: list[int], workers: int) -> tuple[byt
 # ----------------------------------------------------------------------------
 # Publicação (chamada por modelos.py)
 # ----------------------------------------------------------------------------
+def stamp(mid: str, source: str) -> str:
+    return f"{FORMAT}.{REVISION[mid]}|{source}" if mid in REVISION else f"{FORMAT}|{source}"
+
+
 def is_current(pub, mid: str, source: str) -> bool:
     p = pub.pointer["products"].get("mg:" + mid)
-    return bool(p and p.get("source") == f"{FORMAT}|{source}")
+    return bool(p and p.get("source") == stamp(mid, source))
 
 
 def publish(pub, mid: str, source: str, built: tuple[bytes, int, dict], version: int) -> str:
@@ -519,5 +532,5 @@ def publish(pub, mid: str, source: str, built: tuple[bytes, int, dict], version:
     files = [name] + [p["file"] for p in prev]
     if old:
         pub.retire([f for f in old.get("files", []) if f not in files])
-    pub.pointer["products"][key] = {"kind": "mg", "file": name, "head": head, "source": f"{FORMAT}|{source}", **info, "prev": prev, "files": files}
+    pub.pointer["products"][key] = {"kind": "mg", "file": name, "head": head, "source": stamp(mid, source), **info, "prev": prev, "files": files}
     return name

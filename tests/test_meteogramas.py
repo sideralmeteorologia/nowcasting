@@ -79,3 +79,10 @@ def test_nwp_fields_choose_the_right_ones():
         ({"short_name": "max_i10fg", "level": 10, "step_range": "18-24", "lower_limit": 25.0}, ones * 4)])
     assert np.allclose(g["mslp"], 1010) and np.allclose(g["mslp_sd"], .8) and np.allclose(g["wp90"], 6)
     assert np.allclose(g["pg90"], 4)      # janela de 6 h tem preferência
+
+
+def test_coarse_rain_rate_is_dropped():
+    m = {"short_name": "prate", "level": 0, "units": "kg m**-2 s**-1", "step_range": "24"}
+    coarse = np.array([[0, .001], [.004, 0]], np.float32)
+    assert "_rate" not in MG.nwp_fields("data/cmc_gdps/south_america", 24, [(m, coarse)])
+    assert "_rate" in MG.nwp_fields("data/cmc_gdps/south_america", 24, [(m, np.array([[0, .00014], [.0042, 0]], np.float32))])
