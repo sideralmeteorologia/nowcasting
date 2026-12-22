@@ -28,6 +28,7 @@ jobs:
           python - <<'PY'
           import math, os, statistics as st, sys
           from collections import Counter
+          from datetime import datetime, timezone
           from nowcast import radar as R
           tok = os.environ.get("INMET_TOKEN", "").strip()
           if not tok:
@@ -44,12 +45,46 @@ jobs:
           for f in ("temperature", "humidity", "pressure", "windSpeed", "windGust", "rain1h", "rain24h"):
               v = [r[f] for r in rows if r[f] is not None]
               print("RES", f, len(v), (round(min(v), 1), round(st.median(v), 1), round(max(v), 1)) if v else "")
-          ref = [r for r in ing.metar_rows() if r.get("windSpeed") is not None] if hasattr(ing, "metar_rows") else []
-          q = []
-          for r in rows:
-              for m in ref:
-                  d = math.hypot(r["lat"] - m["lat"], (r["lon"] - m["lon"]) * math.cos(math.radians(r["lat"]))) * 111.2
-                  if d < 15 and r["windSpeed"] and m["windSpeed"] >= 9:
-                      q.append(r["windSpeed"] / m["windSpeed"])
-          print("RES vento INMET / METAR a menos de 15 km: mediana", round(st.median(q), 2) if q else None, "pares", len(q))
+          # 24 h de METAR dos aeroportos a menos de 15 km de uma estação, na mesma hora cheia
+          perto = lambda a, b: math.hypot(a["lat"] - b["lat"], (a["lon"] - b["lon"]) * math.cos(math.radians(a["lat"]))) * 111.2
+          par = {}
+          for m in ing.metar_rows():
+              c = [(perto(r, m), r["id"]) for r in rows]
+              d, rid = min(c)
+              if d < 15:
+                  par[m["code"]] = rid
+          metar = {}
+          ids = sorted(par)
+          for k in range(0, len(ids), 12):
+              for m in R._get("https://aviationweather.gov/api/data/metar?format=json&hours=24&ids=" + ",".join(ids[k:k + 12]), timeout=60).json() or []:
+                  h = round(m["obsTime"] / 3600)
+                  if abs(m["obsTime"] - h * 3600) <= 600:
+                      metar[(m["icaoId"], h)] = m
+          serie = {}
+          for r in R.inmet_series(raw):
+              h = round(datetime.strptime(r["observedAt"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).timestamp() / 3600)
+              serie[(r["id"], h)] = r
+          print("RES aeroportos com estação perto:", len(ids), "METAR na hora cheia:", len(metar))
+          num = lambda v: isinstance(v, (int, float))
+          for lag in (-3, -2, -1, 0, 1, 2, 3):
+              e = [abs(serie[(par[c], h + lag)]["temperature"] - m["temp"]) for (c, h), m in metar.items()
+                   if num(m.get("temp")) and serie.get((par[c], h + lag), {}).get("temperature") is not None]
+              print("RES temperatura com atraso", lag, "h: erro médio", round(st.mean(e), 2) if e else None, "pares", len(e))
+          q = [(h % 24, serie[(par[c], h)]["windSpeed"], serie[(par[c], h)]["windGust"], m["wspd"] * 1.852) for (c, h), m in metar.items()
+               if num(m.get("wspd")) and serie.get((par[c], h), {}).get("windSpeed") is not None]
+          for nome, f in (("todas as horas", lambda h: True), ("dia, 12 a 21Z", lambda h: 12 <= h <= 21), ("noite, 22 a 11Z", lambda h: h >= 22 or h < 12)):
+              v = [x for x in q if f(x[0])]
+              if len(v) > 5:
+                  a, b = [x[1] for x in v], [x[3] for x in v]
+                  g = [x[2] for x in v if x[2] is not None]
+                  print("RES vento", nome, "pares", len(v), "médias km/h: INMET", round(st.mean(a), 1), "rajada INMET", round(st.mean(g), 1) if g else None, "METAR", round(st.mean(b), 1),
+                        "razão", round(st.mean(a) / st.mean(b), 2), "correlação", round(st.correlation(a, b), 2))
+          por = {}
+          for (c, h), m in metar.items():
+              s = serie.get((par[c], h))
+              if s and s["windSpeed"] is not None and num(m.get("wspd")):
+                  por.setdefault(c, []).append((s["windSpeed"], m["wspd"] * 1.852))
+          t = sorted((round(st.mean(x[0] for x in v) / max(0.1, st.mean(x[1] for x in v)), 2), c, par[c], round(st.mean(x[0] for x in v), 1), round(st.mean(x[1] for x in v), 1), len(v)) for c, v in por.items() if len(v) >= 8)
+          for x in t:
+              print("RES local", *x)
           PY
