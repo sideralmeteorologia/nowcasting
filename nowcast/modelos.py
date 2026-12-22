@@ -10,6 +10,8 @@ pedidos de intervalo (Range) e só recorre ao Render se faltar algum arquivo.
 Arquivos na release
   modelos-a.json / modelos-b.json   ponteiro (escrito alternadamente: sempre há um
                                     inteiro enquanto o outro é trocado)
+  mg_<chave>_<versão>.bin           séries por ponto dos meteogramas (ver meteogramas.py);
+                                    no ponteiro ficam em "mg:<modelo>"
   idx_<chave>_<versão>.json         índice: caminho público -> onde está o conteúdo
   mpk_<chave>_<versão>_<n>.bin      pacotes com os arquivos convertidos (sem cabeçalho)
 
@@ -23,6 +25,8 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures as cf
+import datetime as dt
+import functools
 import gzip
 import hashlib
 import json
@@ -40,6 +44,7 @@ import numpy as np  # noqa: E402
 
 from . import wrf_adapter as A  # noqa: E402
 from . import mm_adapter as MM  # noqa: E402
+from . import meteogramas as MG  # noqa: E402
 from .public_response import sanitize_public_payload  # noqa: E402
 from .publish import LocalStore, ReleaseStore  # noqa: E402
 
@@ -328,9 +333,13 @@ def assemble_sdb1(entry: bytes, wanted: tuple[str, ...] | None) -> bytes:
     return b"SDB1" + len(hb).to_bytes(4, "little") + hb + b"".join(blobs)
 
 
-def _nwp_job(path: str) -> tuple[str, bytes, int]:
+def _nwp_job(path: str, series: bool = False) -> tuple[str, bytes, int, tuple | None]:
     data, head_len = nwp_entry(A.logical_file("global-nwp", path))
-    return path, data, head_len
+    if not series:
+        return path, data, head_len, None
+    meta, fields, lat, lon = MG.nwp_decode(data, head_len, path.rsplit("/", 1)[0])
+    fields = {k: v if k.startswith("_") else MG.quantize(k, v) for k, v in fields.items()}
+    return path, data, head_len, (meta, fields, lat, lon)
 
 
 # ----------------------------------------------------------------------------
@@ -464,6 +473,35 @@ def wrf_product(pub: Publisher, product: str) -> bool:
     return True
 
 
+def wrf_series(pub: Publisher, product: str) -> bool:
+    """Séries por ponto do mesmo WRF (os .npz já estão no cache em disco)."""
+    try:
+        man = A.manifest(product)
+    except FileNotFoundError:
+        return False
+    meta_entry = man["_index"].get("metadata.json")
+    if not meta_entry or not any(p.endswith(".npz") for p in man["_index"]):
+        return False
+    source = f"{man.get('publishedAt')}|{meta_entry.get('sha256')}"
+    if MG.is_current(pub, product, source):
+        return False
+    raw, frames = A._wrf_meta(product)
+    if _expired(raw["_init"], frames[-1]["_hour"]):
+        return False
+    t0 = time.time()
+    built = MG.wrf_cube(product, WORKERS)
+    MG.publish(pub, product, source, built, int(t0))
+    pub.commit()
+    log(f"{product}: meteogramas, {len(built[0]) / 1e6:.0f} MB em {time.time() - t0:.0f}s")
+    return True
+
+
+def _expired(init: str, last_hour: int) -> bool:
+    """Rodada que já terminou há mais de um dia não vira meteograma."""
+    t = dt.datetime.fromisoformat(init.replace("Z", "+00:00")).timestamp()
+    return t + last_hour * 3600 < time.time() - 86400
+
+
 # ------------------------- WRF legado (JSON pronto) -------------------------
 def legacy_product(pub: Publisher, product: str) -> bool:
     try:
@@ -511,6 +549,18 @@ def legacy_product(pub: Publisher, product: str) -> bool:
 _F_FILE = re.compile(r"^(data/[a-z0-9_]+/[a-z0-9_]+)/F\d{3}(?:-part\d+)?\.json\.gz$")
 
 
+def _publish_cube(pub: Publisher, cube, mid: str, source: str, version: int) -> None:
+    t0 = time.time()
+    try:
+        built = cube.finish()
+        if built and not _expired(built[2]["init"], built[2]["last"]):
+            MG.publish(pub, mid, source, built, version)
+            pub.commit()
+            log(f"{mid}: meteogramas, {len(built[0]) / 1e6:.0f} MB em {time.time() - t0:.0f}s")
+    except Exception as exc:  # noqa: BLE001 - o mapa do modelo não depende disto
+        log(f"{mid}: meteogramas falharam ({type(exc).__name__}: {exc})")
+
+
 def global_nwp(pub: Publisher, deadline: float) -> bool:
     product = "global-nwp"
     try:
@@ -531,7 +581,10 @@ def global_nwp(pub: Publisher, deadline: float) -> bool:
         paths = sorted(groups[group])
         source = hashlib.sha256("|".join(f"{p}:{index[p].get('sha256')}" for p in paths).encode()).hexdigest()[:20]
         old = prev_groups.get(group)
-        if old and old.get("source") == source:
+        mid = MG.GLOBAL_IDS.get(group)
+        fresh = bool(old and old.get("source") == source)
+        series = bool(mid and not MG.is_current(pub, mid, source))
+        if fresh and not series:
             continue
         if time.time() > deadline:
             log("tempo esgotado; os grupos restantes ficam para a próxima execução")
@@ -541,9 +594,18 @@ def global_nwp(pub: Publisher, deadline: float) -> bool:
         key = _safe_key(group.replace("data/", "g-"))
         w = PackWriter(pub.work, key, version)
         entries: dict[str, list] = {}
+        cube = MG.NwpCube(group, mid) if series else None
         with cf.ProcessPoolExecutor(WORKERS) as pool:
-            for path, data, head_len in pool.map(_nwp_job, paths):
-                w.add(path[:-len(".json.gz")] + ".nwx", data, "", kind="n", head_len=head_len)
+            for path, data, head_len, extra in pool.map(functools.partial(_nwp_job, series=series), paths):
+                if not fresh:
+                    w.add(path[:-len(".json.gz")] + ".nwx", data, "", kind="n", head_len=head_len)
+                if extra:
+                    cube.add(*extra)
+        if cube:
+            _publish_cube(pub, cube, mid, source, version)
+        if fresh:
+            changed = True
+            continue
         for path in paths:
             url = _direct_url(index[path])
             if url:
@@ -649,6 +711,28 @@ def multimodels(pub: Publisher) -> bool:
     return True
 
 
+def multimodels_series(pub: Publisher) -> bool:
+    product = MM.PRODUCT
+    try:
+        man = A.manifest(product)
+        run_id = MM._latest_run()
+    except FileNotFoundError:
+        return False
+    source = f"{man.get('publishedAt')}|{run_id}"
+    if MG.is_current(pub, product, source):
+        return False
+    m = json.loads(MM.region_manifest(run_id, MM.REGIONS[0][0]))
+    hours = [int(p["forecastHour"]) for p in m["forecastProducts"]]
+    if _expired(m["initTime"], hours[-1]):
+        return False
+    t0 = time.time()
+    built = MG.mm_cube(run_id, m["initTime"], hours, WORKERS)
+    MG.publish(pub, product, source, built, int(t0))
+    pub.commit()
+    log(f"{product}: meteogramas, {len(built[0]) / 1e6:.0f} MB em {time.time() - t0:.0f}s")
+    return True
+
+
 # ----------------------------------------------------------------------------
 def run(store, work: Path, max_seconds: float, only: set[str] | None = None) -> None:
     t0 = time.time()
@@ -665,6 +749,10 @@ def run(store, work: Path, max_seconds: float, only: set[str] | None = None) -> 
                 wrf_product(pub, product)
             except Exception as exc:  # noqa: BLE001 - um produto com problema não para os outros
                 log(f"{product}: falhou ({type(exc).__name__}: {exc})")
+            try:
+                wrf_series(pub, product)
+            except Exception as exc:  # noqa: BLE001
+                log(f"{product}: meteogramas falharam ({type(exc).__name__}: {exc})")
     for product in sorted(A.WRF_LEGACY_JSON_PRODUCTS):
         if want(product):
             try:
@@ -676,6 +764,10 @@ def run(store, work: Path, max_seconds: float, only: set[str] | None = None) -> 
             multimodels(pub)
         except Exception as exc:  # noqa: BLE001
             log(f"multimodels: falhou ({type(exc).__name__}: {exc})")
+        try:
+            multimodels_series(pub)
+        except Exception as exc:  # noqa: BLE001
+            log(f"multimodels: meteogramas falharam ({type(exc).__name__}: {exc})")
     if want("global-nwp"):
         try:
             global_nwp(pub, deadline)
