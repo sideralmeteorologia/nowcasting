@@ -1,0 +1,55 @@
+name: Testar o token do INMET
+
+# Confere o segredo INMET_TOKEN sem mostrar o token: quantas estações respondem e se a
+# unidade do vento bate com a dos aeroportos vizinhos. Rodar em Actions > Run workflow.
+on:
+  workflow_dispatch:
+  push:
+    paths: [".github/workflows/inmet-teste.yml"]
+
+permissions:
+  contents: read
+
+jobs:
+  teste:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -q -r requirements.txt
+      - name: Consultar o INMET
+        env:
+          INMET_TOKEN: ${{ secrets.INMET_TOKEN }}
+        run: |
+          python - <<'PY'
+          import math, os, statistics as st, sys
+          from collections import Counter
+          from nowcast import radar as R
+          tok = os.environ.get("INMET_TOKEN", "").strip()
+          if not tok:
+              print("::error::O segredo INMET_TOKEN não está cadastrado neste repositório"); sys.exit(1)
+          print("RES token cadastrado, tamanho", len(tok), "- tem espaço ou barra no meio:", any(c in tok for c in " /?&"))
+          ing = object.__new__(R.RadarIngest)
+          rows = ing.inmet_rows()
+          raw = ing._inmet_raw
+          print("RES linhas", len(raw), "estações", len(rows), Counter(r["observedAt"][11:13] for r in rows).most_common(5))
+          if raw:
+              print("RES campos", sorted(raw[0]))
+          if not rows:
+              print("::error::O INMET respondeu sem estações"); sys.exit(1)
+          for f in ("temperature", "humidity", "pressure", "windSpeed", "windGust", "rain1h", "rain24h"):
+              v = [r[f] for r in rows if r[f] is not None]
+              print("RES", f, len(v), (round(min(v), 1), round(st.median(v), 1), round(max(v), 1)) if v else "")
+          ref = [r for r in ing.metar_rows() if r.get("windSpeed") is not None] if hasattr(ing, "metar_rows") else []
+          q = []
+          for r in rows:
+              for m in ref:
+                  d = math.hypot(r["lat"] - m["lat"], (r["lon"] - m["lon"]) * math.cos(math.radians(r["lat"]))) * 111.2
+                  if d < 15 and r["windSpeed"] and m["windSpeed"] >= 9:
+                      q.append(r["windSpeed"] / m["windSpeed"])
+          print("RES vento INMET / METAR a menos de 15 km: mediana", round(st.median(q), 2) if q else None, "pares", len(q))
+          PY

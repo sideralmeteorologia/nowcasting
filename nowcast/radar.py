@@ -272,6 +272,7 @@ class RadarIngest:
         self.hist = None
         self.hist_put: dict[str, float] = {}
         self._inumet_raw = None
+        self._inmet_raw = None
 
     # ---------- índice
     def load(self) -> None:
@@ -727,11 +728,25 @@ class RadarIngest:
             raise RuntimeError("sem INMET_TOKEN (peça o token ao INMET e cadastre o segredo)")
         now = datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0)
         hours = [now - timedelta(hours=h) for h in range(25)]
-        raw = []
+        raw, errors = [], {}
+
+        def one(t):
+            try:
+                return self.inmet_hour(t, token)
+            except Exception as exc:          # as mensagens daqui nunca levam a URL, que contém o token
+                reason = str(exc).split(": ", 1)[-1] if isinstance(exc, RuntimeError) else type(exc).__name__
+                errors[reason] = errors.get(reason, 0) + 1
+                return []
         with ThreadPoolExecutor(4) as pool:
-            for rows in pool.map(lambda t: _safe(lambda tt: self.inmet_hour(tt, token), t) or [], hours):
+            for rows in pool.map(one, hours):
                 raw += rows
-        return inmet_stations(raw)
+        if errors:
+            log(f"INMET: {sum(errors.values())} de {len(hours)} horas falharam ({', '.join(f'{k} x{v}' for k, v in errors.items())})")
+        self._inmet_raw = raw
+        out = inmet_stations(raw)
+        if not out and not errors:
+            log(f"INMET: respondeu sem dados ({len(raw)} linhas); confira se o token está ativo")
+        return out
 
     # ---------- SYNOP (rede mundial da OMM): estações do INMET e dos países vizinhos.
     # Boletins brutos da NOAA (tgftp, um arquivo por hora UTC); coordenadas pelo catálogo
@@ -1010,6 +1025,8 @@ class RadarIngest:
             h.add(r, now)
         for r in inumet_series(self._inumet_raw or {}):
             h.add(r, now)
+        for r in inmet_series(self._inmet_raw or []):
+            h.add(r, now)
         for kind, name in H.FILES.items():
             # no máximo uma publicação a cada 20 min por arquivo
             if kind in h.changed and now - self.hist_put.get(kind, 0) > 1200:
@@ -1087,13 +1104,8 @@ def _num(v):
     return x if np.isfinite(x) else None
 
 
-def inmet_stations(raw: list[dict], now: datetime | None = None) -> list[dict]:
-    """Última observação de cada estação automática do INMET, com chuva de 1 h e 24 h.
-
-    ``raw`` são as linhas horárias de /estacao/dados/AAAA-MM-DD (hora em UTC, "HHMM").
-    """
-    now = now or datetime.now(timezone.utc)
-    per: dict[str, list[tuple[datetime, dict]]] = {}
+def _inmet_lines(raw: list[dict], now: datetime):
+    """(código, hora UTC, campos) de cada linha horária válida."""
     for r in raw or []:
         if not isinstance(r, dict):
             continue
@@ -1104,8 +1116,36 @@ def inmet_stations(raw: list[dict], now: datetime | None = None) -> list[dict]:
             t = datetime.strptime(f"{day[:10]} {hour[:4]}", "%Y-%m-%d %H%M").replace(tzinfo=timezone.utc)
         except ValueError:
             continue
-        if not code or t > now + timedelta(minutes=30):
-            continue
+        if code and t <= now + timedelta(minutes=30):
+            yield code, t, g
+
+
+def _inmet_values(g: dict) -> dict:
+    """Vento do INMET vem em m/s; no site tudo é km/h."""
+    ms = lambda v: round(v * 3.6, 1) if v is not None else None
+    return {"temperature": _num(g.get("TEM_INS")), "humidity": _num(g.get("UMD_INS")), "pressure": _num(g.get("PRE_INS")), "dewpoint": _num(g.get("PTO_INS")),
+            "windSpeed": ms(_num(g.get("VEN_VEL"))), "windGust": ms(_num(g.get("VEN_RAJ"))), "windDirection": _num(g.get("VEN_DIR")), "rain1h": _num(g.get("CHUVA"))}
+
+
+def inmet_series(raw: list[dict], now: datetime | None = None) -> list[dict]:
+    """Todas as horas de todas as estações, para o histórico (meteograma e extremos)."""
+    now = now or datetime.now(timezone.utc)
+    out = []
+    for code, t, g in _inmet_lines(raw, now):
+        values = _inmet_values(g)
+        if any(x is not None for x in values.values()):
+            out.append({"id": f"INMET:{code}", "kind": "auto", "observedAt": t.strftime("%Y-%m-%dT%H:%M:%SZ"), **values})
+    return out
+
+
+def inmet_stations(raw: list[dict], now: datetime | None = None) -> list[dict]:
+    """Última observação de cada estação automática do INMET, com chuva de 1 h e 24 h.
+
+    ``raw`` são as linhas horárias de /estacao/dados/AAAA-MM-DD (hora em UTC, "HHMM").
+    """
+    now = now or datetime.now(timezone.utc)
+    per: dict[str, list[tuple[datetime, dict]]] = {}
+    for code, t, g in _inmet_lines(raw, now):
         per.setdefault(code, []).append((t, g))
     out = []
     for code, obs in per.items():
@@ -1120,15 +1160,10 @@ def inmet_stations(raw: list[dict], now: datetime | None = None) -> list[dict]:
             continue
         rain = [(_t, _num(_g.get("CHUVA"))) for _t, _g in obs if t - timedelta(hours=24) < _t <= t]
         rain24 = [v for _, v in rain if v is not None]
-        ms = lambda v: round(v * 3.6, 1) if v is not None else None
-        temp, dew = _num(g.get("TEM_INS")), _num(g.get("PTO_INS"))
         out.append({
             "id": f"INMET:{code}", "network": "INMET", "code": code,
             "name": str(g.get("DC_NOME") or code).strip().title(), "uf": g.get("UF"),
-            "lat": lat, "lon": lon, "observedAt": t.strftime("%Y-%m-%dT%H:%M:%SZ"),
-            "temperature": temp, "humidity": _num(g.get("UMD_INS")), "pressure": _num(g.get("PRE_INS")),
-            "dewpoint": dew, "windSpeed": ms(_num(g.get("VEN_VEL"))), "windGust": ms(_num(g.get("VEN_RAJ"))),
-            "windDirection": _num(g.get("VEN_DIR")), "rain1h": _num(g.get("CHUVA")),
+            "lat": lat, "lon": lon, "observedAt": t.strftime("%Y-%m-%dT%H:%M:%SZ"), **_inmet_values(g),
             "rain24h": round(sum(rain24), 1) if len(rain24) >= 12 else None,
             "riverLevel": None, "visibility": None, "weather": None, "kind": "auto",
         })

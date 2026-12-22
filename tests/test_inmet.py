@@ -1,6 +1,7 @@
 from datetime import datetime, timezone
 
-from nowcast.radar import inmet_stations
+from nowcast import radar as R
+from nowcast.radar import inmet_series, inmet_stations
 
 
 def row(code, day, hour, **kw):
@@ -27,3 +28,23 @@ def test_latest_and_rain():
     # 24 h até 13Z: 14..23Z de ontem (10 x 1.0) + 00..13Z de hoje (14 x 0.5)
     assert s["rain24h"] == 17.0 and s["rain1h"] == 0.5
     assert s["name"] == "Brasilia"
+
+
+def test_historico_leva_todas_as_horas_e_ignora_as_vazias():
+    now = datetime(2026, 12, 21, 14, 20, tzinfo=timezone.utc)
+    raw = [row("A001", "2026-12-21", "1200", TEM_INS="24", VEN_RAJ="12.5", CHUVA="0"), row("A001", "2026-12-21", "1300", TEM_INS="25"),
+           row("A001", "2026-12-21", "1400"), row("A001", "2026-12-21", "1800", TEM_INS="30")]
+    out = inmet_series(raw, now)
+    assert [(r["id"], r["observedAt"][11:13], r["temperature"], r["windGust"]) for r in out] == [("INMET:A001", "12", 24.0, 45.0), ("INMET:A001", "13", 25.0, None)]
+
+
+def test_erro_do_token_aparece_no_log_sem_o_token(monkeypatch):
+    linhas = []
+    class Resp:
+        status_code, content = 403, b"x"
+    ing = object.__new__(R.RadarIngest)
+    monkeypatch.setenv("INMET_TOKEN", "SEGREDO123")
+    monkeypatch.setattr(R._s, "get", lambda *a, **k: Resp())
+    monkeypatch.setattr(R, "log", linhas.append)
+    assert ing.inmet_rows() == []
+    assert any("25 de 25" in x and "HTTP 403" in x for x in linhas) and not any("SEGREDO123" in x for x in linhas)
