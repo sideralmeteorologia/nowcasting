@@ -7,35 +7,15 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 8
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-python@v6
-        with: {python-version: "3.12"}
-      - run: pip install -q -r requirements.txt
       - run: |
-          python - <<'PY'
-          import re,json,requests
-          from urllib.parse import urljoin
-          B="https://redehidrometeorologica.defesacivil.rs.gov.br/"
-          h=requests.get(B,timeout=40,headers={"User-Agent":"Mozilla/5.0"}).text
-          fila=[urljoin(B,x) for x in re.findall(r'<script[^>]+src=["\']([^"\']+)',h)]; vis=set()
-          while fila:
-              u=fila.pop(0)
-              if u in vis or len(vis)>80: continue
-              vis.add(u); t=requests.get(u,timeout=60).text
-              for y in re.findall(r'["\'](?:\./|/?assets/)([\w.-]+\.js)["\']',t): fila.append(urljoin(B,"assets/"+y))
-              hits=[m for m in re.finditer(r'\.velocidade_m[a-z]+|vento[\w.?]*|km/h|m/s\b',t)]
-              print("JS",u.rsplit("/",1)[1],len(t),len(hits))
-              for m in [m for m in hits if re.search(r'km/h|m/s|velocidade_m',m.group(0))][:30]:
-                  print("..",m.group(0),"::",t[max(0,m.start()-170):m.end()+170].replace("\n"," "))
-          from nowcast import radar as R
-          import inspect
-          cls=[c for n,c in vars(R).items() if inspect.isclass(c) and hasattr(c,"dcrs_query")][0]
-          o=object.__new__(cls); o._dcrs_q=None; print("Q ::",re.sub(r"\s+"," ",o.dcrs_query())[:3000])
-          q=o.dcrs_query() if True else ""
-          r=requests.post(cls.DCRS_URL,json={"query":q},timeout=60).json()
-          tags=r["data"]["tags_data"]; rows=[]
-          for g in (tags if isinstance(tags,list) else [tags]):
-              v=g.get("qualle_meteorologia"); rows+= v if isinstance(v,list) else [v]
-          for x in rows[:4]+[y for y in rows if "Mostardas" in str(y.get("name")) or "Alegrete" in str(y.get("name")) or "Pelotas" in str(y.get("name"))][:6]:
-              print(json.dumps({"n":x.get("name"),"t":x.get("timestamp"),"v":(x.get("data") or {}).get("vento")},ensure_ascii=False)[:900])
+          pip install -q requests; python - <<'PY'
+          import requests,json
+          d=requests.get("https://www.inumet.gub.uy/reportes/estadoActual/datos_inumet_ui_publica.mch",timeout=60).json()
+          V=d["variables"]; E=d["estaciones"]; O=d["observaciones"]
+          for v in V: print("VAR",json.dumps(v,ensure_ascii=False)[:500])
+          for n in ("Paysand","Melo","Rivera","Artigas","Durazno"):
+              for i,e in enumerate(E):
+                  if n in str(e.get("displayNamePublic") or e.get("nombre")):
+                      for v,o in zip(V,O):
+                          if v.get("idStr") in("IntViento","IntRafaga"): print("OBS",e.get("displayNamePublic"),v.get("idStr"),(o.get("datos") or [])[i][-14:] if i<len(o.get("datos") or []) else None)
           PY
