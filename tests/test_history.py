@@ -43,3 +43,20 @@ def test_metar_cycle():
     assert [x["id"] for x in r] == ["REDEMET:SBGR", "REDEMET:SBPA"]
     assert r[0]["temperature"] == 28 and r[0]["observedAt"] == "2026-12-22T13:00:00Z"
     assert r[1]["windGust"] == 40.7 and r[1]["pressure"] == 1009
+
+
+def test_vento_gravado_com_conversao_errada_e_corrigido_ao_carregar():
+    import gzip, json
+    now = 1_797_957_000.0
+    h = History()
+    for sid, vento in (("DCRS:37", 227.2), ("INUMET:4", 27.8), ("METAR:SBPA", 20.4)):
+        h.add({"id": sid, "kind": "auto", "observedAt": "2026-12-22T16:00:00Z", "windSpeed": vento, "temperature": 25}, now)
+    doc = json.loads(gzip.decompress(h.dump("met", now)))
+    velho = {**doc}
+    velho.pop("v")
+    def le(d):
+        g = History()
+        g.load(gzip.compress(json.dumps(d).encode()), "met")
+        return {k: next(iter(v.values()))["windSpeed"][1] for k, v in g.st.items()}
+    assert le(velho) == {"DCRS:37": 63.1, "INUMET:4": 15.0, "METAR:SBPA": 20.4}
+    assert le(doc) == {"DCRS:37": 227.2, "INUMET:4": 27.8, "METAR:SBPA": 20.4}

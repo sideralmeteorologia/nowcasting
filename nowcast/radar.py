@@ -892,7 +892,7 @@ class RadarIngest:
             if isinstance(d, dict):
                 d = d.get("value")
             return _num(d)
-        ms = lambda v: round(v * 3.6, 1) if v is not None else None  # a API publica o vento em m/s
+        # vento já em km/h: é a unidade que o próprio site da Defesa Civil mostra para estes campos
         out = []
         for x in rows:
             pos, data, names = x.get("position") or {}, x.get("data") or {}, x.get("name") or {}
@@ -912,8 +912,8 @@ class RadarIngest:
                         "name": str(names.get("local") or names.get("general") or code).strip(), "uf": "RS",
                         "lat": la, "lon": lo, "observedAt": obs,
                         "temperature": val(data, "temperatura", "atual"), "humidity": val(data, "umidade", "atual"),
-                        "pressure": val(data, "pressaoatmos", "atual"), "windSpeed": ms(val(data, "vento", "velocidade_media")),
-                        "windGust": ms(val(data, "vento", "velocidade_maxima")), "windDirection": val(data, "vento", "direcao"),
+                        "pressure": val(data, "pressaoatmos", "atual"), "windSpeed": val(data, "vento", "velocidade_media"),
+                        "windGust": val(data, "vento", "velocidade_maxima"), "windDirection": val(data, "vento", "direcao"),
                         "rain1h": val(data, "chuva", "acumulado", "h001"), "rain24h": val(data, "chuva", "acumulado", "h024"),
                         "riverLevel": val(data, "rio", "rio_nivel"), "kind": "auto"})
         return out
@@ -1175,7 +1175,7 @@ def inumet_series(d: dict) -> list[dict]:
                 if val is None or not 0 <= k < len(fechas):
                     continue
                 row = rows.setdefault((si, k), {"id": f"INUMET:{ests[si].get('id')}", "kind": "auto", "observedAt": str(fechas[k])})
-                row[f] = round(val * 1.852, 1) if f in ("windSpeed", "windGust") else val
+                row[f] = val   # vento: o arquivo diz "nudos", mas os valores são km/h (METAR do mesmo aeroporto x 1,852)
     return list(rows.values())
 
 
@@ -1201,7 +1201,6 @@ def inumet_parse(d: dict, now: float) -> list[dict]:
                     cur[key] = val
                     cur["_t"] = max(cur.get("_t", 0), t)
                     break
-    kt = lambda x: round(x * 1.852, 1) if x is not None else None
     out = []
     for si, v in latest.items():
         if si >= len(ests):
@@ -1217,7 +1216,7 @@ def inumet_parse(d: dict, now: float) -> list[dict]:
                     "uf": "UY" if str(e.get("gerencia") or "").upper() != "SMN" else "AR", "lat": la, "lon": lo,
                     "observedAt": datetime.fromtimestamp(v["_t"], timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
                     "temperature": v.get("TempAire"), "humidity": v.get("HumRelativa"), "dewpoint": v.get("TempPtoRocio"),
-                    "pressure": pres, "windSpeed": kt(v.get("IntViento")), "windGust": kt(v.get("IntRafaga")),
+                    "pressure": pres, "windSpeed": v.get("IntViento"), "windGust": v.get("IntRafaga"),
                     "windDirection": v.get("DirViento"), "visibility": (v["Visibilidad"] * 1000 if v.get("Visibilidad") is not None else None),
                     "rain1h": v.get("precipHoraria"), "kind": "auto" if e.get("tipoAutomatica") else "synop"})
     return out

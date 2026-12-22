@@ -12,7 +12,7 @@ def test_inumet_parse_ultimo_valor():
     rows = inumet_parse(d, now)
     assert len(rows) == 1
     r = rows[0]
-    assert r["temperature"] == 25.3 and r["windSpeed"] == 18.5 and r["observedAt"] == "2026-12-21T16:00:00Z"
+    assert r["temperature"] == 25.3 and r["windSpeed"] == 10.0 and r["observedAt"] == "2026-12-21T16:00:00Z"
     assert r["network"] == "INUMET" and r["uf"] == "UY"
 
 

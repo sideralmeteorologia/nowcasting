@@ -15,6 +15,9 @@ from datetime import datetime, timezone
 HOURS = 48
 FIELDS = ["temperature", "dewpoint", "humidity", "pressure", "windSpeed", "windGust", "windDirection", "rain1h", "rain24h", "riverLevel"]
 RAIN_FIELDS = ["rain1h", "rain24h"]
+# até a versão 1 o vento destas redes foi gravado com conversão indevida (as duas já publicam em km/h)
+VERSION = 2
+WIND_FIX = {"DCRS": 3.6, "INUMET": 1.852}
 FILES = {"met": "stations_history.json.gz", "rain": "stations_history_rain.json.gz"}
 
 
@@ -81,7 +84,7 @@ class History:
             if any(cols):
                 out[sid] = cols
         doc = {"updated": datetime.fromtimestamp(now, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-               "start": first * 3600, "step": 3600, "n": HOURS, "fields": fields, "stations": out}
+               "v": VERSION, "start": first * 3600, "step": 3600, "n": HOURS, "fields": fields, "stations": out}
         return gzip.compress(json.dumps(doc, separators=(",", ":")).encode(), 6, mtime=0)
 
     def load(self, data: bytes, kind: str) -> int:
@@ -90,9 +93,12 @@ class History:
         for sid, cols in doc["stations"].items():
             self.kind[sid] = kind
             hours = self.st.setdefault(sid, {})
+            fix = WIND_FIX.get(sid.split(":")[0], 1) if doc.get("v", 1) < VERSION else 1
             for f, c in zip(doc["fields"], cols):
                 for i, v in enumerate(c or []):
                     if v is not None:
+                        if fix != 1 and f in ("windSpeed", "windGust"):
+                            v = round(v / fix, 1)
                         # distância 0: o que já foi publicado não é trocado por leitura mais distante
                         hours.setdefault(h0 + i, {}).setdefault(f, (0.0, float(v)))
         return len(doc["stations"])
