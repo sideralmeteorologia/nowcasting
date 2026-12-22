@@ -12,6 +12,7 @@ Arquivos na release
                                     inteiro enquanto o outro é trocado)
   mg_<chave>_<versão>.bin           séries por ponto dos meteogramas (ver meteogramas.py);
                                     no ponteiro ficam em "mg:<modelo>"
+  c3_<chave>_<versão>.bin           volumes 3D das tempestades do WRF (ver celulas3d.py), "c3:<produto>"
   idx_<chave>_<versão>.json         índice: caminho público -> onde está o conteúdo
   mpk_<chave>_<versão>_<n>.bin      pacotes com os arquivos convertidos (sem cabeçalho)
 
@@ -45,6 +46,7 @@ import numpy as np  # noqa: E402
 from . import wrf_adapter as A  # noqa: E402
 from . import mm_adapter as MM  # noqa: E402
 from . import meteogramas as MG  # noqa: E402
+from . import celulas3d as C3  # noqa: E402
 from .public_response import sanitize_public_payload  # noqa: E402
 from .publish import LocalStore, ReleaseStore  # noqa: E402
 
@@ -753,6 +755,13 @@ def run(store, work: Path, max_seconds: float, only: set[str] | None = None) -> 
                 wrf_series(pub, product)
             except Exception as exc:  # noqa: BLE001
                 log(f"{product}: meteogramas falharam ({type(exc).__name__}: {exc})")
+            try:
+                if C3.product(pub, product):
+                    log(f"{product}: volumes 3D atualizados")
+            except FileNotFoundError:
+                pass
+            except Exception as exc:  # noqa: BLE001
+                log(f"{product}: volumes 3D falharam ({type(exc).__name__}: {exc})")
     for product in sorted(A.WRF_LEGACY_JSON_PRODUCTS):
         if want(product):
             try:
