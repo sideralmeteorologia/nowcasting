@@ -57,7 +57,8 @@ jobs:
         run: |
           if [ "$NOWCAST_MODE" = "loop" ]; then
             ( while sleep 1800; do gh workflow run modelos.yml --ref main -R "$GITHUB_REPOSITORY" || true; done ) >/dev/null 2>&1 &
-            trap "kill $! || true" EXIT
+            chama=$!
+            trap 'kill "$chama" || true' EXIT
           fi
           python -m nowcast.main --mode "$NOWCAST_MODE" --max-seconds "$NOWCAST_MAX_SECONDS"
 
