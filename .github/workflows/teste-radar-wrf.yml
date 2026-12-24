@@ -2,9 +2,9 @@ name: Comparar WRF de teste com o radar (temporário)
 on:
   push:
     branches: [teste-radar-wrf]
-    paths: ["teste/radar_wrf.py", ".github/workflows/teste-radar-wrf.yml"]
+    paths: ["teste/chuva.py", ".github/workflows/teste-radar-wrf.yml"]
 permissions:
-  contents: write
+  contents: read
 jobs:
   comparar:
     runs-on: ubuntu-latest
@@ -21,8 +21,5 @@ jobs:
           for r in 51341672654 51364252011; do gh run download $r -R sideralmeteorologia/sideral-web -D sim; done
           find sim -name '*.npz' | sort
       - env:
-          REDEMET_API_KEY: ${{ secrets.REDEMET_API_KEY }}
-        run: python teste/radar_wrf.py
-      - run: |
-          git config user.name sideral; git config user.email sideralmeteorologia@gmail.com
-          git add teste/resultado.npz; git commit -qm "Resultado da comparação"; git push -q origin HEAD:teste-radar-wrf; ls -la teste
+          INMET_TOKEN: ${{ secrets.INMET_TOKEN }}
+        run: python teste/chuva.py
