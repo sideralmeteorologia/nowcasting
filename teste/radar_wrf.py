@@ -8,7 +8,7 @@ from scipy import ndimage as nd
 sys.path.insert(0, ".")
 from nowcast import radar as R
 
-T0 = datetime(2026, 12, 23, 6, tzinfo=timezone.utc)
+T0 = datetime(2026, 12, 24, 6, tzinfo=timezone.utc)
 AGORA = datetime.now(timezone.utc) - timedelta(minutes=15)
 HORAS = [T0 + timedelta(minutes=30 * k) for k in range(49)]
 sim = {}
@@ -100,8 +100,4 @@ for fonte in ("redemet", "cptec"):
 for n, d in sim.items():
     out["sim_" + n] = np.clip(np.round(d["dbz"].astype("f4")), 0, 80).astype("u1")
 for r, (la, lo) in grade.items(): out["lat_" + r], out["lon_" + r] = la.astype("f4"), lo.astype("f4")
-for r in ("sul", "sudeste"):
-    for e in ("antiga", "completa"):
-        d = sim.get(f"{r}-{e}-mp8")
-        if d is not None: out[f"hgt_{r}_{e}"] = d["hgt"].astype("f4")
-np.savez_compressed("teste/resultado.npz", **out)
+np.savez_compressed("teste/resultado24.npz", **out)

@@ -4,7 +4,7 @@ on:
     branches: [teste-radar-wrf]
     paths: ["teste/chuva.py", ".github/workflows/teste-radar-wrf.yml"]
 permissions:
-  contents: read
+  contents: write
 jobs:
   comparar:
     runs-on: ubuntu-latest
@@ -17,9 +17,26 @@ jobs:
       - env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          mkdir sim
-          for r in 51341672654 51364252011; do gh run download $r -R sideralmeteorologia/sideral-web -D sim; done
-          find sim -name '*.npz' | sort
+          mkdir sim sim23
+          gh run download 51613808795 -R sideralmeteorologia/sideral-web -D sim
+          find sim -name '*20261223.npz' -exec mv {} sim23/ \;
+          for r in 51364252011 51341672654; do gh run download $r -R sideralmeteorologia/sideral-web -D sim23/$r; done
       - env:
           INMET_TOKEN: ${{ secrets.INMET_TOKEN }}
-        run: python teste/chuva.py
+        run: |
+          python teste/chuva.py 24 20261224
+          mv sim sim24; mv sim23 sim; python teste/chuva.py 23 ""
+          mv sim sim23; mv sim24 sim
+      - env:
+          REDEMET_API_KEY: ${{ secrets.REDEMET_API_KEY }}
+        run: |
+          python teste/radar_wrf.py
+          python - <<'PY'
+          import glob, numpy as np
+          o = {}
+          for f in glob.glob("sim23/*20261223.npz"): o["sim_" + f.split("/")[-1][:-4]] = np.clip(np.round(np.load(f)["dbz"].astype("f4")), 0, 80).astype("u1")
+          print("RES 23/12", list(o)); np.savez_compressed("teste/ecmwf23.npz", **o)
+          PY
+      - run: |
+          git config user.name sideral; git config user.email sideralmeteorologia@gmail.com
+          git add teste/resultado24.npz teste/ecmwf23.npz; git commit -qm "Resultado de 24/12"; git push -q origin HEAD:teste-radar-wrf
