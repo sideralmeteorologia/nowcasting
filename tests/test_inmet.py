@@ -1,4 +1,9 @@
-from datetime import datetime, timezone
+import gzip
+import json
+import time
+from datetime import datetime, timedelta, timezone
+
+import requests
 
 from nowcast import radar as R
 from nowcast.radar import inmet_series, inmet_stations
@@ -48,3 +53,53 @@ def test_erro_do_token_aparece_no_log_sem_o_token(monkeypatch):
     monkeypatch.setattr(R, "log", linhas.append)
     assert ing.inmet_rows() == []
     assert any("25 de 25" in x and "HTTP 403" in x for x in linhas) and not any("SEGREDO123" in x for x in linhas)
+
+
+def _iso(horas):
+    return (datetime.now(timezone.utc) - timedelta(hours=horas)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _est(code, horas, temp=20.0):
+    return {"id": f"INMET:{code}", "network": "INMET", "code": code, "observedAt": _iso(horas), "temperature": temp}
+
+
+class Loja:
+    def __init__(self, rows):
+        campos = ["id", "network", "code", "observedAt", "temperature"]
+        self.data = gzip.compress(json.dumps({"fields": campos, "rows": [[r.get(k) for k in campos] for r in rows]}).encode())
+
+    def get(self, name):
+        assert name == "stations.json.gz"
+        return self.data
+
+
+def test_sem_conexao_desiste_cedo(monkeypatch):
+    linhas, pedidos = [], []
+    def get(*a, **k):
+        pedidos.append(k["timeout"])
+        time.sleep(0.02)
+        raise requests.ConnectTimeout("url com SEGREDO123")
+    ing = object.__new__(R.RadarIngest)
+    monkeypatch.setenv("INMET_TOKEN", "SEGREDO123")
+    monkeypatch.setattr(R._s, "get", get)
+    monkeypatch.setattr(R, "log", linhas.append)
+    assert ing.inmet_rows() == [] and ing.inmet_down()
+    assert 4 <= len(pedidos) <= 8 and pedidos[0] == (5, 60)
+    assert any("25 de 25" in x and "ConnectTimeout" in x for x in linhas) and not any("SEGREDO123" in x for x in linhas)
+
+
+def test_mantem_a_ultima_leitura_publicada_por_3_horas():
+    ing = object.__new__(R.RadarIngest)
+    ing.store = Loja([_est("A001", 1), _est("A002", 4), {**_est("X", 1), "id": "SBBR", "network": "REDEMET"}])
+    out = ing.inmet_keep_last([])
+    assert [(r["id"], r["temperature"]) for r in out] == [("INMET:A001", 20.0)]
+
+
+def test_leitura_nova_substitui_e_mais_antiga_nao():
+    ing = object.__new__(R.RadarIngest)
+    ing.store = Loja([_est("A001", 2), _est("A002", 1)])
+    out = {r["code"]: r["temperature"] for r in ing.inmet_keep_last([_est("A001", 1, 25.0), _est("A002", 2, 30.0), _est("A003", 6, 15.0)])}
+    assert out == {"A001": 25.0, "A002": 20.0, "A003": 15.0}
+    # sem conexão, horas antigas do cache não entram
+    ing._inmet_offline = 4
+    assert "A003" not in {r["code"] for r in ing.inmet_keep_last([_est("A003", 6)])}
