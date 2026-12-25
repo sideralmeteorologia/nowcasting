@@ -695,7 +695,19 @@ class RadarIngest:
     # e-mail ao INMET e guardado no segredo INMET_TOKEN do repositório.
     # Uma chamada traz todas as estações de uma hora (UTC); horas fechadas ficam em cache e
     # a cada ciclo só as 3 mais recentes são pedidas de novo (dados que chegam atrasados).
+    # Há máquinas do GitHub Actions que não conseguem conectar no INMET: conexão com limite curto
+    # e, depois de INMET_MAX_OFFLINE falhas sem nenhuma resposta, as outras horas nem são tentadas
+    # (este ciclo roda junto com o do satélite e dos raios e não pode ficar parado).
     INMET_API = "https://apitempo.inmet.gov.br/token/estacao/dados"
+    INMET_TIMEOUT = (5, 60)  # conexão, leitura (s)
+    INMET_MAX_OFFLINE = 4
+    INMET_KEEP_HOURS = 3     # sem resposta, a última leitura publicada vale por este tempo
+    _inmet_offline = 0       # falhas de conexão no ciclo
+    _inmet_answered = False  # o servidor respondeu algo no ciclo
+    _inmet_last: dict[str, dict] | None = None
+
+    def inmet_down(self) -> bool:
+        return self._inmet_offline > 0 and not self._inmet_answered
 
     def inmet_hour(self, t: datetime, token: str) -> list[dict]:
         key = t.strftime("%Y-%m-%d %H")
@@ -703,9 +715,13 @@ class RadarIngest:
         fresh = datetime.now(timezone.utc) - t < timedelta(hours=3)
         if key in cache and not fresh:
             return cache[key]
+        if self.inmet_down() and self._inmet_offline >= self.INMET_MAX_OFFLINE:
+            raise RuntimeError(f"INMET {key}: sem conexão, não tentada")
         try:
-            r = _s.get(f"{self.INMET_API}/{t:%Y-%m-%d}/{t:%H}00/{token}", timeout=60)
+            r = _s.get(f"{self.INMET_API}/{t:%Y-%m-%d}/{t:%H}00/{token}", timeout=self.INMET_TIMEOUT)
+            self._inmet_answered = True
         except requests.RequestException as exc:
+            self._inmet_offline += 1
             # a mensagem original traz a URL, que contém o token: não vai para o log público
             raise RuntimeError(f"INMET {key}: {type(exc).__name__}") from None
         if r.status_code == 204 or not r.content:
@@ -729,6 +745,7 @@ class RadarIngest:
         now = datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0)
         hours = [now - timedelta(hours=h) for h in range(25)]
         raw, errors = [], {}
+        self._inmet_offline, self._inmet_answered = 0, False
 
         def one(t):
             try:
@@ -747,6 +764,32 @@ class RadarIngest:
         if not out and not errors:
             log(f"INMET: respondeu sem dados ({len(raw)} linhas); confira se o token está ativo")
         return out
+
+    def inmet_keep_last(self, fresh: list[dict]) -> list[dict]:
+        """Completa ``fresh`` com a última leitura boa de cada estação, com o horário real dela.
+
+        No início da execução a última leitura vem do stations.json.gz já publicado.
+        """
+        if self._inmet_last is None:
+            self._inmet_last = {}
+            try:
+                old = self.store.get("stations.json.gz")
+                if old:
+                    d = json.loads(gzip.decompress(old))
+                    rows = [dict(zip(d["fields"], r)) for r in d["rows"]]
+                    self._inmet_last = {r["id"]: r for r in rows if r.get("network") == "INMET" and r.get("observedAt")}
+            except Exception as exc:
+                log(f"INMET: última leitura publicada ilegível: {exc}")
+        limit = iso(time.time() - self.INMET_KEEP_HOURS * 3600)
+        out = {k: r for k, r in self._inmet_last.items() if r["observedAt"] >= limit}
+        for r in fresh:
+            # sem conexão, o que há em ``fresh`` são só horas em cache: vale o mesmo limite
+            if self.inmet_down() and r["observedAt"] < limit:
+                continue
+            if r["id"] not in out or r["observedAt"] >= out[r["id"]]["observedAt"]:
+                out[r["id"]] = r
+        self._inmet_last = out
+        return list(out.values())
 
     # ---------- SYNOP (rede mundial da OMM): estações do INMET e dos países vizinhos.
     # Boletins brutos da NOAA (tgftp, um arquivo por hora UTC); coordenadas pelo catálogo
@@ -773,7 +816,7 @@ class RadarIngest:
             log(f"ISD (coordenadas OMM): {exc}")
         for kind in ("M", "T"):  # o catálogo do INMET é mais preciso para o Brasil
             try:
-                for r in _get(f"https://apitempo.inmet.gov.br/estacoes/{kind}", timeout=60).json():
+                for r in _get(f"https://apitempo.inmet.gov.br/estacoes/{kind}", timeout=self.INMET_TIMEOUT, tries=1 if self.inmet_down() else 3).json():
                     oscar = str(r.get("CD_OSCAR") or "")
                     m = re.search(r"-(\d{5})$", oscar)
                     la, lo = _num(r.get("VL_LATITUDE")), _num(r.get("VL_LONGITUDE"))
@@ -974,11 +1017,14 @@ class RadarIngest:
             src["REDEMET"] = {"count": 0, "ok": False}
         try:
             inmet = self.inmet_rows()
-            src["INMET"] = {"count": len(inmet), "ok": bool(inmet)}
+            inmet_ok = bool(inmet) and not self.inmet_down()
         except Exception as exc:
             log(f"INMET estações: {exc}")
-            inmet = []
-            src["INMET"] = {"count": 0, "ok": False}
+            inmet, inmet_ok = [], False
+        inmet = self.inmet_keep_last(inmet)
+        src["INMET"] = {"count": len(inmet), "ok": inmet_ok}
+        if inmet and not inmet_ok:
+            log(f"INMET: fora do ar, mantida a última leitura de {len(inmet)} estações")
         have = {r["code"] for r in rows}
         noaa = [r for r in self.metar_rows() if r["code"] not in have]
         rows += inmet
