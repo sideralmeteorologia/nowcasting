@@ -1,0 +1,38 @@
+name: Testar a área nova do satélite (temporário)
+on:
+  push:
+    branches: [satelite-america-do-sul]
+    paths: [".github/workflows/teste-area.yml"]
+permissions:
+  contents: write
+jobs:
+  teste:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.12"}
+      - run: pip install -q -r requirements.txt pytest
+      - run: |
+          cat > /tmp/t.py <<'PY'
+          import sys, time, tempfile, resource, json
+          sys.path.insert(0, ".")
+          from pathlib import Path
+          from nowcast import main, publish
+          out = Path("amostra"); out.mkdir()
+          class S:
+              assets = {}
+              def open(self): pass
+              def get(self, n): return None
+              def put(self, n, d, *_): (out / n).write_bytes(d); self.assets[n] = 1
+              def delete(self, n): self.assets.pop(n, None)
+          n = main.Nowcast(S(), Path(tempfile.mkdtemp())); n.load(); t = time.time(); print("quadros", n.abi_cycle(backfill=1), f"{time.time()-t:.0f}s", "memória MB", resource.getrusage(resource.RUSAGE_SELF).ru_maxrss // 1024)
+          for f in sorted(out.iterdir()):
+              print("RES", f.name, f.stat().st_size)
+              if "_C13_" not in f.name and "_C02_lo" not in f.name and f.name != "manifest.json": f.unlink()
+          PY
+          python /tmp/t.py
+      - run: |
+          git config user.name sideral; git config user.email sideralmeteorologia@gmail.com
+          git add amostra; git commit -qm "Amostra da área nova"; git push -q origin HEAD:refs/heads/satelite-amostra

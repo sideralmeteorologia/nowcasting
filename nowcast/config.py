@@ -6,9 +6,10 @@ import os
 BUCKET_URL = os.environ.get("GOES_BUCKET_URL", "https://noaa-goes19.s3.amazonaws.com")
 SATELLITE = "G19"
 
-# Recorte: América do Sul (lon oeste negativo). Linhas de norte para sul.
-LON0, LON1 = -82.0, -32.0
-LAT0, LAT1 = -45.0, 10.0
+# Recorte: América do Sul inteira, da Terra do Fogo ao Caribe (lon oeste negativo).
+# Linhas de norte para sul. O lado maior fica abaixo de 4096 px, limite de muitos celulares.
+LON0, LON1 = -92.0, -28.0
+LAT0, LAT1 = -58.0, 15.0
 HI_STEP = 0.02  # graus (~2,2 km)
 LO_FACTOR = 2   # quadro "lo" = média 2x2 do "hi" (~4,4 km)
 

@@ -85,6 +85,14 @@ class Nowcast:
                 m = json.loads(raw)
             except ValueError:
                 m = {}
+        # Mudou a área: os quadros antigos não servem, porque o site desenha todos com o mesmo
+        # recorte. Também não dá para refazê-los com o mesmo nome (a borda guarda por 7 dias).
+        area = {"lon0": config.LON0, "lon1": config.LON1, "lat0": config.LAT0, "lat1": config.LAT1}
+        old = m.get("domain")
+        if old and any(old.get(k) != v for k, v in area.items()):
+            m["satAfter"] = max((f["key"] for f in m.get("frames", [])), default=m.get("satAfter", ""))
+            m["frames"] = []
+            log(f"[init] área nova do satélite; quadros só depois de {m['satAfter']}")
         lons, lats = target_axes()
         hi_w, hi_h = len(lons), len(lats)
         m.update({
@@ -180,7 +188,7 @@ class Nowcast:
         lo_cut = frame_key(utcnow() - timedelta(hours=config.LO_WINDOW_HOURS))
         todo = []
         for fk in sorted(groups):
-            if fk < lo_cut:
+            if fk < lo_cut or fk <= self.manifest.get("satAfter", ""):
                 continue
             g = groups[fk]
             complete = len(g["files"]) == len(config.BANDS)
