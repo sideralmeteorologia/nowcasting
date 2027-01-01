@@ -1,0 +1,11 @@
+name: Sonda dos volumes do INPE
+on:
+  push:
+    branches: [sonda-volumes]
+jobs:
+  s:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v5
+      - run: pip install -q requests numpy netCDF4 && python scripts/sonda_volumes.py
