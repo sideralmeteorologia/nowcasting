@@ -339,8 +339,11 @@ class Nowcast:
         log(f"[glm] recuperação: {n} flashes; {glm.STATS}")
         self.mark_glm_complete()
         self.glm_publish()
+        self.avisos_cycle()
         self.radar_cycle(force=True)
+        self.avisos_cycle()
         self.abi_cycle(backfill=config.BACKFILL_FRAMES)
+        self.avisos_cycle()
         if mode == "once":
             self.save()
             self.avisos_cycle()
