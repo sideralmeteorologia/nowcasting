@@ -21,6 +21,7 @@ import numpy as np
 
 from . import abi, config, glm, s3
 from .avisos import NAME as AVISOS, Avisos
+from .volumes import Volumes
 from .goes_grid import target_axes
 from .publish import LocalStore, ReleaseStore
 from .radar import RadarIngest
@@ -66,6 +67,10 @@ class Nowcast:
             radar_store.open()
             self.radar = RadarIngest(radar_store)
             self.radar.load()
+        self.radar_store = radar_store
+        self.volumes = Volumes(log)
+        if radar_store is not None:
+            self.volumes.load(radar_store)
         self.last_radar = 0.0
         self.avisos = Avisos(log)
         self.work = workdir
@@ -390,6 +395,15 @@ class Nowcast:
             self.avisos.start()
         except Exception:
             log(f"[avisos] erro:\n{traceback.format_exc()}")
+        if self.radar_store is None:
+            return
+        try:
+            n = self.volumes.publish(self.radar_store)
+            if n:
+                log(f"[volumes] publicadas {n} varreduras; {len(self.volumes.scans)} no índice")
+            self.volumes.start()
+        except Exception:
+            log(f"[volumes] erro:\n{traceback.format_exc()}")
 
     def mark_glm_complete(self) -> None:
         # Arquivos chegam com ~1 min de atraso: considera completo até 2 min atrás.
