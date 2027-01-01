@@ -33,6 +33,7 @@ ASSET = re.compile(r"^vol_\d{12}_\d{9,11}\.bin$")
 HORAS = 3
 CADA = 60
 MIN_DBZ = 5.0
+WEAK = 15.0
 LEVELS = list(range(2, 17))
 PLANES = [[f"z{h:02d}", .5] for h in LEVELS] + [["max", .5], ["t18", .1], ["t45", .1], ["vil", .5]]
 UA = {"User-Agent": "SideralMeteorologia/1.0 (+https://sideralmeteorologia.com.br)"}
@@ -82,7 +83,7 @@ def box_count(m: np.ndarray, r: int) -> np.ndarray:
 
 
 def clean(z: np.ndarray) -> np.ndarray:
-    """Tira interferência (traços retos saindo do radar) e pontos soltos."""
+    """Tira interferência (traços retos saindo do radar), anel da borda do alcance e pontos soltos."""
     z = z.copy()
     _, ny, nx = z.shape
     y, x = np.mgrid[:ny, :nx]
@@ -95,9 +96,20 @@ def clean(z: np.ndarray) -> np.ndarray:
     bad = (cover >= .15) & (cover - side >= .12) & (cover >= 3 * side)
     bad = bad | np.roll(bad, 1) | np.roll(bad, -1)
     z[:, bad[az] & far] = np.nan
+    # anel na borda do alcance: cobre a volta toda numa faixa de poucos km, com sinal fraco
+    dist = np.hypot(dx, dy).astype(int)
+    full = np.maximum(np.bincount(dist.ravel()), 1)
+    echo = np.isfinite(z).any(axis=0)
+    cover = np.bincount(dist[echo], minlength=len(full)) / full
+    side = np.median([np.roll(cover, k) for k in (-10, -9, -8, -7, 7, 8, 9, 10)], axis=0)
+    ring = (np.arange(len(full)) > 60) & (cover >= .2) & (cover >= 2.5 * side)
+    ring = ring | np.roll(ring, 1) | np.roll(ring, -1)
+    z[:, ring[dist]] = np.where(z[:, ring[dist]] < WEAK, np.nan, z[:, ring[dist]])
+    # ponto solto sai; eco fraco só fica onde há área contínua (ruído do receptor é salpicado)
     for k in range(len(z)):
         ok = np.isfinite(z[k])
-        z[k][ok & (box_count(ok, 2) < 6)] = np.nan
+        n = box_count(ok, 2)
+        z[k][ok & ((n < 6) | ((z[k] < WEAK) & (n < 13)))] = np.nan
     return z
 
 

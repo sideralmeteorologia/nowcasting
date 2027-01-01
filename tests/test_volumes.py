@@ -46,7 +46,7 @@ def test_planos_conferem_com_o_arquivo():
         got = V.decode(planes[k], (N, N), .5)
         both = np.isfinite(got) & np.isfinite(want[k])
         assert np.abs(got[both] - want[k][both]).max() <= .2501
-        assert (np.isfinite(got) != np.isfinite(want[k])).sum() < 12          # só pontas soltas somem
+        assert (np.isfinite(got) != np.isfinite(want[k])).sum() < 40          # só a beirada fraca some
     assert meta["max"] == 62
     la, lo, dbz, t18, t45 = meta["cel"][0]
     assert abs(la - (-27 - 60 * .009)) < .01 and abs(lo - (-53 + 140 * .009)) < .01 and dbz == 62
@@ -70,6 +70,19 @@ def test_traco_de_interferencia_sai_e_celula_fica():
     out = V.clean(z)
     assert np.isfinite(out[0, 99:102, :88]).sum() < 10
     assert np.isfinite(out[0, 55:65, 135:145]).all()
+
+
+def test_anel_da_borda_e_chuvisco_de_ruido_saem():
+    rng = np.random.default_rng(1)
+    z = field()
+    y, x = np.mgrid[:N, :N]
+    r = np.hypot(y - 99.5, x - 99.5)
+    z[0] = np.where((r > 88) & (r < 91) & (z[0] < 0), 9, z[0])
+    z[1] = np.where((rng.random((N, N)) < .2) & (z[1] < 0), 8, z[1])
+    out = V.clean(np.where(z >= V.MIN_DBZ, z, np.nan))
+    far = np.hypot(y - 60, x - 140) > 60
+    assert np.isfinite(out[0][far]).sum() == 0 and np.isfinite(out[1][far]).sum() < 60
+    assert np.nanmax(out[0]) == 62
 
 
 def test_grade_estranha_e_recusada():
