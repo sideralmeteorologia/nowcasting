@@ -20,6 +20,7 @@ from pathlib import Path
 import numpy as np
 
 from . import abi, config, glm, s3
+from .avisos import NAME as AVISOS, Avisos
 from .goes_grid import target_axes
 from .publish import LocalStore, ReleaseStore
 from .radar import RadarIngest
@@ -66,6 +67,7 @@ class Nowcast:
             self.radar = RadarIngest(radar_store)
             self.radar.load()
         self.last_radar = 0.0
+        self.avisos = Avisos(log)
         self.work = workdir
         self.manifest: dict = {}
         self.glm_seen: set[str] = set()
@@ -331,6 +333,8 @@ class Nowcast:
         glm_since = self.glm_rebuild_start()
         self.glm_floor = int(glm_since.timestamp())
         log(f"[init] modo={mode}; quadros no manifesto={len(self.manifest['frames'])}; GLM desde {iso(glm_since)}")
+        self.avisos.load(_safe(self.store.get, AVISOS))
+        self.avisos.start()
         n = self.glm_cycle(glm_since)
         log(f"[glm] recuperação: {n} flashes; {glm.STATS}")
         self.mark_glm_complete()
@@ -339,6 +343,7 @@ class Nowcast:
         self.abi_cycle(backfill=config.BACKFILL_FRAMES)
         if mode == "once":
             self.save()
+            self.avisos_cycle()
             self.radar_cycle(force=True, flush_only=True)
             return
         while time.time() - t_start < max_seconds:
@@ -350,7 +355,9 @@ class Nowcast:
                 if time.time() - self.last_glm_publish >= config.GLM_PUBLISH_SECONDS:
                     self.glm_publish()
                 self.radar_cycle()
+                self.avisos_cycle()
                 self.abi_cycle()
+                self.avisos_cycle()
             except Exception:
                 log(f"[loop] erro:\n{traceback.format_exc()}")
             sleep = config.POLL_SECONDS - (time.time() - loop_t)
@@ -372,6 +379,14 @@ class Nowcast:
                 self.radar.flush(force=True)
         except Exception:
             log(f"[radar] erro:\n{traceback.format_exc()}")
+
+    def avisos_cycle(self) -> None:
+        try:
+            if self.avisos.publish(self.store):
+                log(f"[avisos] publicados: {len(self.avisos.items)}")
+            self.avisos.start()
+        except Exception:
+            log(f"[avisos] erro:\n{traceback.format_exc()}")
 
     def mark_glm_complete(self) -> None:
         # Arquivos chegam com ~1 min de atraso: considera completo até 2 min atrás.
