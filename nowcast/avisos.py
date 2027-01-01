@@ -244,7 +244,8 @@ class Avisos:
         with self.lock:
             rows = sorted(self.items.values(), key=lambda a: (-a["sev"], -a["em"], a["id"]))
         fontes = {k: {**v, "n": sum(a["org"] == k and a["ini"] <= now < a["fim"] for a in rows)} for k, v in self.fontes.items()}
-        out = {"updated": dt.datetime.fromtimestamp(now, dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "fontes": fontes, "avisos": rows}
+        seen = max((v["em"] for v in fontes.values()), default=0) or now      # hora da consulta, não da publicação
+        out = {"updated": dt.datetime.fromtimestamp(seen, dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "fontes": fontes, "avisos": rows}
         return gzip.compress(json.dumps(out, ensure_ascii=False, separators=(",", ":")).encode(), 6)
 
     # a consulta roda à parte para não atrasar raios, radar e satélite; quem publica é o laço principal
