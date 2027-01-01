@@ -246,6 +246,8 @@ class Volumes:
         threading.Thread(target=job, daemon=True).start()
 
     def publish(self, store) -> int:
+        if self.busy:                                       # espera a leva terminar: um arquivo só por ciclo
+            return 0
         with self.lock:
             new, self.ready = self.ready, []
         floor = time.time() - HORAS * 3600
