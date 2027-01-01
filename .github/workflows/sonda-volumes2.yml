@@ -1,0 +1,30 @@
+name: sonda-volumes2
+on: {push: {branches: [sonda-volumes2]}}
+permissions: {contents: read}
+jobs:
+  sonda:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: '3.12'}
+      - run: pip install -q -r requirements.txt
+      - run: |
+          cat > s.py <<'P'
+          import time, json, gzip
+          from pathlib import Path
+          from nowcast.volumes import Volumes, INDEX
+          from nowcast.publish import LocalStore
+          st=LocalStore(Path('saida')); v=Volumes(print)
+          while True:
+              t=time.time(); v.collect(); n=v.publish(st); print(n,'varreduras em',round(time.time()-t,1),'s',flush=True)
+              if not n: break
+          i=json.loads(gzip.decompress(st.get(INDEX)))
+          print('indice',len(st.get(INDEX)),'B; arquivos',[(p.name,p.stat().st_size) for p in Path('saida').iterdir()])
+          for r,m in i['radares'].items():
+              S=[s for s in i['scans'] if s['r']==r]; u=S[-1]
+              print(r,m,len(S),'atraso min',round((time.time()-u['t'])/60),'max',u['max'],'KB',round(sum(u['n'])/1024),'planos KB',[round(x/1024,1) for x in u['n']],u['cel'][:3])
+          P
+          PYTHONPATH=. python s.py
+      - uses: actions/upload-artifact@v4
+        with: {name: volumes, path: saida, retention-days: 1}
