@@ -1,0 +1,9 @@
+plugins { id 'com.android.application' }
+android {
+  namespace 'br.com.sideralmeteorologia.app'
+  compileSdk 36
+  defaultConfig { applicationId 'br.com.sideralmeteorologia.app'; minSdk 23; targetSdk 35; versionCode 1; versionName '1.0' }
+  buildTypes { release { minifyEnabled true; shrinkResources true; proguardFiles getDefaultProguardFile('proguard-android-optimize.txt') } }
+  lint { abortOnError false }
+}
+dependencies { implementation "com.google.androidbrowserhelper:androidbrowserhelper:${project.findProperty('abh') ?: '2.5.0'}" }

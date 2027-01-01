@@ -1,0 +1,47 @@
+name: Aplicativos (Android e Windows)
+on: {push: {branches: [apps], paths: ['apps/**', '.github/workflows/apps.yml']}}
+permissions: {contents: write}
+env: {GH_TOKEN: '${{ github.token }}', R: '${{ github.repository }}'}
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - run: gh release view apps -R "$R" >/dev/null 2>&1 || gh release create apps -R "$R" --prerelease --latest=false -t "Aplicativos (arquivos de montagem)" -n "Arquivos intermediários. Baixe o aplicativo em sideralmeteorologia.com.br/baixar"
+  android:
+    needs: release
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-java@v4
+        with: {distribution: temurin, java-version: '17'}
+      - uses: gradle/actions/setup-gradle@v4
+        with: {gradle-version: '8.11.1'}
+      - run: |
+          cd apps/android
+          V=$(curl -fsS https://dl.google.com/android/maven2/com/google/androidbrowserhelper/androidbrowserhelper/maven-metadata.xml | grep -oP '<version>\K[0-9.]+(?=</version>)' | sort -V | tail -1); echo "biblioteca $V"
+          gradle --no-daemon -q assembleRelease -Pabh=$V
+          cp app/build/outputs/apk/release/app-release-unsigned.apk sideral-sem-assinatura.apk; ls -l *.apk
+          gh release upload apps -R "$R" --clobber sideral-sem-assinatura.apk
+  windows:
+    needs: release
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+      - shell: pwsh
+        run: |
+          cd apps/windows
+          & "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /nologo /target:winexe /platform:anycpu /optimize /win32icon:sideral.ico /out:Sideral.exe Sideral.cs
+          if ($LASTEXITCODE) { exit 1 }
+          $m = "${env:ProgramFiles(x86)}\NSIS\makensis.exe"; if (!(Test-Path $m)) { choco install nsis -y --no-progress | Out-Null }
+          & $m /V2 instalador.nsi; if ($LASTEXITCODE) { exit 1 }
+          Get-Item *.exe | Format-Table Name, Length
+          Start-Process .\Sideral-Setup.exe /S -Wait
+          $d = "$env:LOCALAPPDATA\Programs\Sideral Meteorologia"; Get-ChildItem $d | Format-Table Name, Length
+          $l = (New-Object -ComObject WScript.Shell).CreateShortcut("$([Environment]::GetFolderPath('Desktop'))\Sideral Meteorologia.lnk"); "atalho -> $($l.TargetPath)"
+          if (!(Test-Path $l.TargetPath)) { exit 1 }
+          Start-Process $l.TargetPath; Start-Sleep 25
+          Get-CimInstance Win32_Process -Filter "Name='msedge.exe' or Name='chrome.exe'" | Where-Object CommandLine -match '--app=' | Select-Object -First 1 -ExpandProperty CommandLine
+          Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+          $b = [Windows.Forms.Screen]::PrimaryScreen.Bounds; $i = New-Object Drawing.Bitmap $b.Width, $b.Height; [Drawing.Graphics]::FromImage($i).CopyFromScreen(0, 0, 0, 0, $i.Size); $i.Save("$pwd\teste-windows.png")
+          Start-Process "$d\Desinstalar.exe" "/S _?=$d" -Wait; "restou atalho: $(Test-Path "$([Environment]::GetFolderPath('Desktop'))\Sideral Meteorologia.lnk")"
+          gh release upload apps -R "$env:R" --clobber Sideral-Setup.exe teste-windows.png

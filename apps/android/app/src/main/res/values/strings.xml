@@ -1,0 +1,5 @@
+<resources>
+  <color name="fundo">#1f2329</color>
+  <string name="asset_statements" translatable="false">[{\"relation\":[\"delegate_permission/common.handle_all_urls\"],\"target\":{\"namespace\":\"web\",\"site\":\"https://sideralmeteorologia.com.br\"}}]</string>
+  <string name="a1">Nowcasting</string><string name="a2">SideralWeb</string><string name="a3">Tempestade em 3D</string>
+</resources>
