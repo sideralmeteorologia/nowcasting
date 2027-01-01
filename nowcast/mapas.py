@@ -35,6 +35,8 @@ PREFIX = "mp:"
 MAX_SIDE = 560                   # pontos no lado maior da imagem
 KEEP_AFTER_END = 12 * 3600       # rodada encerrada há mais de 12 h sai da comparação
 
+SKIP = {"g-ecmwf-eps"}            # só traz probabilidades: nada para comparar em mapa
+
 # nome -> (tipo, a, b)
 CODES = {
     "dbz": ("l", 0, .5), "pr": ("q", 0, .004), "acc": ("q", 0, .009), "r24": ("q", 0, .009),
@@ -251,7 +253,7 @@ def update(pub, deadline: float, only: set[str] | None = None, log=print) -> int
             pub.commit()
     for key in sorted(k for k in products if k.startswith("mg:")):
         mid, mg = key[3:], products[key]
-        if (only is not None and mid not in only) or _over(mg["init"], mg["last"]):
+        if mid in SKIP or (only is not None and mid not in only) or _over(mg["init"], mg["last"]):
             continue
         source, old = f"{FORMAT}|{mg['file']}", products.get(PREFIX + mid)
         if old and old.get("source") == source:
