@@ -1,0 +1,11 @@
+name: Sonda dos avisos oficiais
+on:
+  push:
+    branches: [sonda-avisos]
+jobs:
+  s:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v5
+      - run: pip install -q requests numpy && python scripts/sonda_avisos.py
