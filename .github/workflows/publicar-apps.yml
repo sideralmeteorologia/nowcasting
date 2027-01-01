@@ -1,0 +1,20 @@
+name: Publicar aplicativos
+on: {push: {branches: [apps], paths: ['.github/workflows/publicar-apps.yml']}}
+permissions: {contents: write}
+env: {GH_TOKEN: '${{ github.token }}', R: '${{ github.repository }}'}
+jobs:
+  p:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - run: |
+          cd apps/pronto; sha256sum *.apk *.exe
+          cat > /tmp/n.md <<'N'
+          Aplicativos da Sideral Meteorologia. Abrem o site numa janela própria e mostram sempre a versão mais recente.
+
+          - **Sideral.apk**: Android 7 ou mais novo. O Android pede permissão para instalar de fora da Play Store.
+          - **Sideral-Setup.exe**: Windows 10 ou 11, sem senha de administrador. O Windows pode avisar que não conhece o programa, porque ele não tem assinatura paga.
+
+          Também em https://sideralmeteorologia.com.br/baixar
+          N
+          gh release create app-v1.0 -R "$R" --target apps --latest -t "Sideral 1.0 para Android e Windows" -F /tmp/n.md Sideral.apk Sideral-Setup.exe
