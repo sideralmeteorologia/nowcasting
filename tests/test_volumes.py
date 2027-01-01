@@ -135,3 +135,27 @@ def test_ciclo_publica_indice_e_apaga_o_velho(tmp_path):
     w.scans[1]["t"] -= 6 * 3600
     w.publish(store)
     assert json.loads(gzip.decompress(store.get(V.INDEX)))["scans"] == [] and s["f"] not in store.assets
+
+
+def test_arquivo_ruim_nao_derruba_e_leitura_em_paralelo_e_segura():
+    import threading
+
+    v = V.Volumes(lambda *_: None)
+    body = nc(field())
+    try:
+        with pytest.raises(Exception):
+            v.build(b"isto nao e netcdf")
+        stop = threading.Event()
+
+        def busy():
+            while not stop.is_set():                       # o laço principal lendo outros NetCDF
+                V.read_nc(body)
+
+        t = threading.Thread(target=busy)
+        t.start()
+        for _ in range(12):
+            assert v.build(body)[1]["max"] == 62
+        stop.set()
+        t.join()
+    finally:
+        v.close()

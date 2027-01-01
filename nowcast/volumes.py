@@ -17,10 +17,12 @@ from __future__ import annotations
 
 import gzip
 import json
+import multiprocessing
 import re
 import threading
 import time
 import zlib
+from concurrent.futures import ProcessPoolExecutor
 from datetime import datetime, timezone
 
 import numpy as np
@@ -196,6 +198,7 @@ class Volumes:
         self.last, self.published, self.checked = 0.0, 0.0, 0
         self.busy = False
         self.first = True
+        self.pool = None
 
     def load(self, store) -> None:
         try:
@@ -210,6 +213,24 @@ class Volumes:
         used = {s["f"] for s in self.scans}
         for name in [n for n in list(store.assets) if ASSET.match(n) and n not in used]:
             store.delete(name)
+
+    def build(self, payload: bytes) -> tuple[list[bytes], dict]:
+        # Em outro processo: a biblioteca NetCDF/HDF5 não aceita duas linhas de execução ao mesmo
+        # tempo (o laço principal lê satélite e raios) e derruba o programa inteiro se isso ocorre.
+        if self.pool is None:
+            self.pool = ProcessPoolExecutor(1, mp_context=multiprocessing.get_context("spawn"))
+        try:
+            return self.pool.submit(build, payload).result(timeout=120)
+        except ValueError:
+            raise
+        except Exception:
+            self.close()
+            raise
+
+    def close(self) -> None:
+        pool, self.pool = self.pool, None
+        if pool is not None:
+            pool.shutdown(wait=False, cancel_futures=True)
 
     def collect(self) -> None:
         r = self.http.get(STAC, params={"limit": 300 if self.first else 60}, timeout=(10, 60))
@@ -227,7 +248,7 @@ class Volumes:
             try:
                 q = self.http.get(href, timeout=(10, 60))
                 q.raise_for_status()
-                planes, meta = build(q.content)
+                planes, meta = self.build(q.content)
             except Exception as exc:  # noqa: BLE001 - um radar com problema não para os outros
                 self.fails[href] = self.fails.get(href, 0) + 1
                 self.log(f"[volumes] {radar} {t}: {type(exc).__name__}: {str(exc)[:140]}")

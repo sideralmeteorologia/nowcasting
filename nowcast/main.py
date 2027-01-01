@@ -353,6 +353,7 @@ class Nowcast:
             self.save()
             self.avisos_cycle()
             self.radar_cycle(force=True, flush_only=True)
+            self.volumes.close()
             return
         while time.time() - t_start < max_seconds:
             loop_t = time.time()
@@ -374,6 +375,7 @@ class Nowcast:
         self.glm_publish()
         self.save()
         self.radar_cycle(force=True, flush_only=True)
+        self.volumes.close()
         log(f"[fim] tempo esgotado ({max_seconds:.0f}s); chamadas à API: {getattr(self.store, 'calls', 0)}")
 
     def radar_cycle(self, force=False, flush_only=False) -> None:
