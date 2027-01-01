@@ -1,0 +1,28 @@
+name: teste-apk
+on: {push: {branches: [apps], paths: ['.github/workflows/teste-apk.yml']}}
+permissions: {contents: write}
+env: {GH_TOKEN: '${{ github.token }}', R: '${{ github.repository }}'}
+jobs:
+  t:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v5
+      - run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules; sudo udevadm control --reload-rules; sudo udevadm trigger --name-match=kvm
+          cp apps/pronto/Sideral.apk .
+          cat > t.sh <<'S'
+          adb install Sideral.apk
+          adb shell 'echo "chrome --disable-fre --no-default-browser-check --no-first-run" > /data/local/tmp/chrome-command-line'
+          adb shell am set-debug-app --persistent com.android.chrome
+          adb shell dumpsys package com.android.chrome | grep versionName | head -1
+          adb shell am start -W -n br.com.sideralmeteorologia.app/com.google.androidbrowserhelper.trusted.LauncherActivity
+          sleep 30
+          adb exec-out screencap -p > teste-android.png
+          adb shell dumpsys activity activities | grep -E "topResumedActivity|mResumedActivity" | head -2
+          adb shell pm get-app-links br.com.sideralmeteorologia.app | tail -4
+          adb logcat -d | grep -iE "digital.?asset|OriginVerifier|AndroidRuntime" | tail -12
+          S
+      - uses: reactivecircus/android-emulator-runner@v2
+        with: {api-level: 34, target: google_apis_playstore, arch: x86_64, profile: pixel_6, disable-animations: false, script: bash t.sh}
+      - run: gh release upload apps -R "$R" --clobber teste-android.png

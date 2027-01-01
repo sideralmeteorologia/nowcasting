@@ -1,5 +1,5 @@
 name: Aplicativos (Android e Windows)
-on: {push: {branches: [apps], paths: ['apps/**', '.github/workflows/apps.yml']}}
+on: {push: {branches: [apps], paths: ['apps/android/**', 'apps/windows/**', '.github/workflows/apps.yml']}}
 permissions: {contents: write}
 env: {GH_TOKEN: '${{ github.token }}', R: '${{ github.repository }}'}
 jobs:
