@@ -19,10 +19,13 @@ jobs:
           adb shell am start -W -n br.com.sideralmeteorologia.app/com.google.androidbrowserhelper.trusted.LauncherActivity
           sleep 30
           adb exec-out screencap -p > teste-android.png
+          adb shell am start -W -a android.intent.action.VIEW -d https://sideralmeteorologia.com.br/nowcasting -n br.com.sideralmeteorologia.app/com.google.androidbrowserhelper.trusted.LauncherActivity
+          sleep 30
+          adb exec-out screencap -p > teste-android2.png
           adb shell dumpsys activity activities | grep -E "topResumedActivity|mResumedActivity" | head -2
           adb shell pm get-app-links br.com.sideralmeteorologia.app | tail -4
-          adb logcat -d | grep -iE "digital.?asset|OriginVerifier|AndroidRuntime" | tail -12
+          adb logcat -d | grep -iE "digital.?asset|OriginVerifier|FATAL EXCEPTION" | tail -12
           S
       - uses: reactivecircus/android-emulator-runner@v2
         with: {api-level: 34, target: google_apis_playstore, arch: x86_64, profile: pixel_6, disable-animations: false, script: bash t.sh}
-      - run: gh release upload apps -R "$R" --clobber teste-android.png
+      - run: gh release upload apps -R "$R" --clobber teste-android.png teste-android2.png
