@@ -110,6 +110,9 @@ class Arquivo:
         corte = (datetime.fromtimestamp(agora, BR) - timedelta(days=DIAS - 1)).strftime("%Y%m%d")
         for nome in [x for x in list(dest.assets) if (m := NOME.match(x)) and m[1] < corte]:
             dest.delete(nome)
+        dias = sorted({m[1] for x in dest.assets if (m := NOME.match(x)) and x.endswith(".json.gz")})
+        if n or "arq_dias.json" not in dest.assets:
+            dest.put("arq_dias.json", json.dumps({"dias": dias}).encode(), "application/json")
         return n
 
     def start(self) -> None:
