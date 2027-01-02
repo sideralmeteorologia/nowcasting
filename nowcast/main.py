@@ -21,6 +21,7 @@ import numpy as np
 
 from . import abi, config, glm, s3
 from .avisos import NAME as AVISOS, Avisos
+from .arquivo import Arquivo
 from .volumes import Volumes
 from .goes_grid import target_axes
 from .publish import LocalStore, ReleaseStore
@@ -71,6 +72,7 @@ class Nowcast:
         self.volumes = Volumes(log)
         if radar_store is not None:
             self.volumes.load(radar_store)
+        self.arquivo = Arquivo(lambda tag: ReleaseStore(tag=tag), log) if isinstance(radar_store, ReleaseStore) else None
         self.last_radar = 0.0
         self.avisos = Avisos(log)
         self.work = workdir
@@ -404,6 +406,8 @@ class Nowcast:
             if n:
                 log(f"[volumes] publicadas {n} varreduras; {len(self.volumes.scans)} no índice")
             self.volumes.start()
+            if self.arquivo:
+                self.arquivo.start()
         except Exception:
             log(f"[volumes] erro:\n{traceback.format_exc()}")
 
